@@ -1,0 +1,1297 @@
+name: LK-ST21-BAKASU-SUSFS
+
+# LunarKnight whyred 4.19 (Android 13-17 ROM)
+#   BakaSU (mode SUSFS inline hook bawaan BakaSU) + SUSFS v2.4.x (patch NonGKI mainline)
+#   + NoMount + Neutron clang + AnyKernel3
+# Hook: BakaSU memakai hook inline ala simonpunk (static key). Skrip hook NonGKI dipasang,
+# lalu satu-satunya selisih dengan BakaSU (tanda tangan ksu_handle_sys_read) dibetulkan.
+# Tanpa kprobe, tanpa syscall-table hook, tanpa glue KernelSU-Next.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: "Nama kernel (release string), contoh 4.19.325-st21-LunarKnight"
+        type: string
+        default: "4.19.325-st21-LunarKnight"
+      author:
+        description: "Author (user@host), contoh Shirakumo@Github"
+        type: string
+        default: "Shirakumo@Github"
+      nomount_branch:
+        description: "Branch NoMount"
+        type: choice
+        options: [dev, master]
+        default: dev
+      susfs_source:
+        description: "Sumber patch+hook SUSFS (nongki = NonGKI_Kernel_Build_2nd, repo = file di root repo kernel)"
+        type: choice
+        options: [nongki, repo]
+        default: nongki
+      susfs_variant:
+        description: "Label varian SUSFS yang tampil di manager"
+        type: choice
+        options: [GKI, NON-GKI]
+        default: GKI
+
+permissions:
+  contents: read
+
+env:
+  KERNEL_REPO: https://github.com/IndraSenzZ/LunarKnight.git
+  KERNEL_BRANCH: back
+  DEFCONFIG: vendor/whyred-perf_defconfig
+  KERNEL_NAME_IN: ${{ github.event.inputs.kernel_name || '4.19.325-st21-LunarKnight' }}
+  AUTHOR_IN: ${{ github.event.inputs.author || 'Shirakumo@Github' }}
+  KSU_REPO: https://github.com/IndraSenzZ/BakaSU.git
+  KSU_BRANCH: main
+  KSU_TAGS_REPO: https://github.com/Baka-SU/BakaSU.git
+  NONGKI_REPO: https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git
+  NONGKI_BRANCH: mainline
+  NOMOUNT_REPO: https://github.com/maxsteeel/nomount.git
+  NM_BRANCH: ${{ github.event.inputs.nomount_branch || 'dev' }}
+  SUSFS_SOURCE: ${{ github.event.inputs.susfs_source || 'nongki' }}
+  SUSFS_VARIANT_LABEL: ${{ github.event.inputs.susfs_variant || 'GKI' }}
+  SUSFS_EXPECT_SERIES: "v2.4."
+  NOMOUNT_MIN_VERSION: "2.3.1"
+  NOMOUNT_MIN_MASTER: "786"
+  NOMOUNT_MIN_DEV: "853"
+  KCFLAGS_BASE: "-Wno-error -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types -Wno-error=strict-prototypes -Wno-error=unused-but-set-variable -Wno-error=unused-variable"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Paket build
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio zip zstd lz4 xz-utils patch python3 git curl \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          python3 --version
+
+      - name: Clone kernel + cek source bersih
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" lk
+          cd lk
+          echo "Kernel commit: $(git log -1 --format='%h %s')"
+          for p in fs/susfs.c include/linux/susfs.h drivers/kernelsu KernelSU fs/nomount; do
+            [ ! -e "$p" ] || { echo "::error::source tidak bersih, sudah ada $p"; exit 1; }
+          done
+          if grep -rIlE 'ksu_handle_|CONFIG_KSU' fs kernel security drivers/input include 2>/dev/null | head -n 3 | grep .; then
+            echo "::error::source sudah mengandung hook/KSU lama, harus bersih"; exit 1
+          fi
+          ls susfs_patch_to_4.19.patch susfs_inline_hook_patches.sh 2>/dev/null || true
+
+      - name: Penamaan kernel + author
+        run: |
+          set -euo pipefail
+          cd lk
+          V=$(sed -n 's/^VERSION *= *//p' Makefile | head -n1)
+          P=$(sed -n 's/^PATCHLEVEL *= *//p' Makefile | head -n1)
+          SL=$(sed -n 's/^SUBLEVEL *= *//p' Makefile | head -n1)
+          EX=$(sed -n 's/^EXTRAVERSION *= *//p' Makefile | head -n1)
+          [ -z "$EX" ] || { echo "::error::EXTRAVERSION tidak kosong ($EX)"; exit 1; }
+          BASE="$V.$P.$SL"
+          NAME="$KERNEL_NAME_IN"
+          case "$NAME" in
+            "$BASE"*) SUFFIX="${NAME#"$BASE"}" ;;
+            *)        SUFFIX="-${NAME#-}" ;;
+          esac
+          printf '%s' "$SUFFIX" | grep -Eq '^-[A-Za-z0-9._+-]+$' \
+            || { echo "::error::nama kernel tidak valid: '$NAME' (hanya huruf/angka . _ + -)"; exit 1; }
+          case "$AUTHOR_IN" in
+            *@*) AU="${AUTHOR_IN%%@*}"; AH="${AUTHOR_IN#*@}" ;;
+            *)   AU="$AUTHOR_IN"; AH="Github" ;;
+          esac
+          printf '%s' "$AU" | grep -Eq '^[A-Za-z0-9._-]+$' && printf '%s' "$AH" | grep -Eq '^[A-Za-z0-9._-]+$' \
+            || { echo "::error::author tidak valid: '$AUTHOR_IN' (format user@host, tanpa spasi)"; exit 1; }
+          # localversion bawaan source dibuang, seluruh sufiks dipegang CONFIG_LOCALVERSION
+          ls localversion* 2>/dev/null | grep -qvx 'localversion-st' && { echo "::error::ada localversion lain"; exit 1; } || true
+          rm -f localversion*
+          {
+            echo "KERNEL_BASE=$BASE"
+            echo "LOCALVERSION_TAG=$SUFFIX"
+            echo "EXPECT_RELEASE=$BASE$SUFFIX"
+            echo "KBUILD_BUILD_USER=$AU"
+            echo "KBUILD_BUILD_HOST=$AH"
+          } >> "$GITHUB_ENV"
+          echo "Kernel : $BASE$SUFFIX"
+          echo "Author : $AU@$AH"
+
+      - name: Ambil patch + hook SUSFS
+        run: |
+          set -euo pipefail
+          if [ "$SUSFS_SOURCE" = "nongki" ]; then
+            git clone --depth=1 -b "$NONGKI_BRANCH" "$NONGKI_REPO" nongki
+            P=nongki/Patches/Patch/susfs_patch_to_4.19.patch
+            H=nongki/Patches/susfs_inline_hook_patches.sh
+            echo "NonGKI commit: $(git -C nongki log -1 --format='%h %s')"
+          else
+            P=lk/susfs_patch_to_4.19.patch
+            H=lk/susfs_inline_hook_patches.sh
+          fi
+          [ -s "$P" ] && [ -s "$H" ] || { echo "::error::patch/hook SUSFS tidak ditemukan ($P, $H)"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/susfs"
+          cp "$P" "$RUNNER_TEMP/susfs/susfs.patch"
+          cp "$H" "$RUNNER_TEMP/susfs/hook.sh"
+          grep -m1 '^+#define SUSFS_VERSION' "$P" || true
+          echo "SUSFS_DIR=$RUNNER_TEMP/susfs" >> "$GITHUB_ENV"
+
+      - name: Integrasi BakaSU
+        run: |
+          set -euo pipefail
+          cd lk
+          git clone -q -b "$KSU_BRANCH" "$KSU_REPO" KernelSU
+          # fork tanpa tag -> ambil tag resmi upstream agar nama versi benar
+          git -C KernelSU fetch -q --tags "$KSU_TAGS_REPO" || echo "::warning::tag upstream BakaSU gagal diambil (nama versi memakai fallback)"
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'CONFIG_KSU) += kernelsu/' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          [ "$(grep -c '^endmenu' drivers/Kconfig)" = 1 ] || { echo "::error::drivers/Kconfig: jumlah endmenu tidak 1"; exit 1; }
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          for f in Kbuild Kconfig tools/inline_hook_check.mk tools/susfs_compat.mk; do
+            [ -f "drivers/kernelsu/$f" ] || { echo "::error::BakaSU: drivers/kernelsu/$f tidak ada"; exit 1; }
+          done
+          grep -q 'KSU_SUSFS' drivers/kernelsu/Kconfig || { echo "::error::BakaSU tanpa opsi KSU_SUSFS"; exit 1; }
+          CNT=$(git -C KernelSU rev-list --count HEAD)
+          echo "BakaSU: $(git -C KernelSU log -1 --format='%h %s')"
+          echo "BakaSU tag: $(git -C KernelSU describe --tags --abbrev=0 2>/dev/null || echo 'tidak ada')  versi kode: $((30000 + CNT + 700))"
+
+      - name: Patch SUSFS 4.19
+        run: |
+          set -euo pipefail
+          cd lk
+          cat > "$RUNNER_TEMP/fix_rejects.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Finish the SUSFS 4.19 patch (v2.4.0) on a tree that is slightly different from the one
+          the patch was made on.
+
+          Only a few known hunks are re-applied here (include / declaration hunks and one anchored
+          hunk that hooks the mount allocator vfs_create_mount(): LunarKnight has the fs_context mount API
+          backported, so alloc_vfsmnt() lives there and not in vfs_kern_mount()). Every rejected hunk is classified by its own content, not by a
+          counter or by a marker that may also come from another hunk (v2.4.0 uses the label
+          `bypass_orig_flow:` in several functions of fs/namespace.c). Any hunk that is not known
+          aborts the build and prints the hunk.
+          Run from the kernel root right after `patch -p1`.
+          """
+          import os, re, subprocess, sys
+
+
+          def die(m):
+              print("::error::" + m)
+              sys.exit(1)
+
+
+          def rd(p):
+              with open(p, encoding="utf-8") as f:
+                  return f.read()
+
+
+          def wr(p, s):
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s)
+
+
+          def once(s, old, new, what):
+              n = s.count(old)
+              if n != 1:
+                  die(f"{what}: anchor {old.strip()[:60]!r} found {n} times (need 1)")
+              return s.replace(old, new)
+
+
+          INC_DEF = "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif // #ifdef CONFIG_KSU_SUSFS\n"
+
+          # A new (non-clone) mount gets its struct mount in vfs_create_mount() on this tree (fs_context API,
+          # same place as the official SUSFS 5.4 patch). The hunk of the 4.19 patch that targets vfs_kern_mount()
+          # therefore has to be re-applied there.
+          MNT_SITE_RE = (r"(?m)^struct vfsmount \*vfs_create_mount\(struct fs_context \*fc\)\n"
+                         r"\{\n(.*?)^\}\n")
+          ALLOC_RE = (r"\tmnt = alloc_vfsmnt\((?P<arg>[^;\n]+)\);\n"
+                      r"\tif \(!mnt\)\n\t\treturn ERR_PTR\(-ENOMEM\);\n")
+
+
+          def mnt_alloc_site(s):
+              """-> (function name, regex match of its body)."""
+              m = re.search(MNT_SITE_RE, s, re.S)
+              if not m or "alloc_vfsmnt(" not in m.group(1):
+                  die("fs/namespace.c: vfs_create_mount() with alloc_vfsmnt() not found (tree without fs_context mount API?)")
+              return "vfs_create_mount", m
+          # ---- re-appliers: idempotent, each one checks its own result in its own scope ------------
+          def fix_ns_include():
+              p = "fs/namespace.c"
+              s = rd(p)
+              if "<linux/susfs_def.h>" in s:
+                  return
+              s = once(s, '#include "pnode.h"\n', INC_DEF + '\n#include "pnode.h"\n', p)
+              s = once(s, '#include "internal.h"\n',
+                       '#include "internal.h"\n\n'
+                       '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+                       'extern bool susfs_is_current_ksu_domain(void);\n'
+                       'extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n\n'
+                       '#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n\n'
+                       '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n', p)
+              wr(p, s)
+
+
+          def fix_ns_mount_alloc():
+              p = "fs/namespace.c"
+              s = rd(p)
+              fn, m = mnt_alloc_site(s)
+              body = m.group(1)
+              if "susfs_alloc_non_unshare_ksu_vfsmnt" in body:
+                  return
+              am = list(re.finditer(ALLOC_RE, body))
+              if len(am) != 1:
+                  die(f"{p}: {fn}(): alloc_vfsmnt() anchor not found ({len(am)} matches)")
+              arg = am[0].group("arg")                       # "name" or 'fc->source ?: "none"'
+              sus_arg = arg if "?:" in arg else arg + ' ?: "none"'
+              new = ("#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                     "\t// - We will just stop checking for ksu process if /sdcard/Android is accessible,\n"
+                     "\t//   for the sake of performance\n"
+                     "\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n"
+                     "\t\tif (susfs_is_current_ksu_domain()) {\n"
+                     f"\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt({sus_arg});\n"
+                     "\t\t\tgoto bypass_orig_flow;\n"
+                     "\t\t}\n"
+                     "\t}\n"
+                     "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n"
+                     f"\tmnt = alloc_vfsmnt({arg});\n\n"
+                     "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                     "bypass_orig_flow:\n"
+                     "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                     "\tif (!mnt)\n\t\treturn ERR_PTR(-ENOMEM);\n")
+              body = body[:am[0].start()] + new + body[am[0].end():]
+              s = s[:m.start(1)] + body + s[m.end(1):]
+              wr(p, s)
+              print(f"  mount allocation hook placed in {fn}()")
+          def fix_cmdline():
+              p = "fs/proc/cmdline.c"
+              s = rd(p)
+              if "susfs_spoof_cmdline_or_bootconfig" in s:
+                  return
+              s = once(s, "static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n",
+                       "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                       "extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;\n"
+                       "extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n"
+                       "#endif\n\n"
+                       "static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n"
+                       "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                       "\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {\n"
+                       "\t\tsusfs_spoof_cmdline_or_bootconfig(m);\n"
+                       "\t\tseq_putc(m, '\\n');\n"
+                       "\t\treturn 0;\n"
+                       "\t}\n"
+                       "#endif\n", p)
+              wr(p, s)
+
+
+          def fix_task_mmu_include():
+              p = "fs/proc/task_mmu.c"
+              s = rd(p)
+              if "<linux/susfs_def.h>" in s:
+                  return
+              inc = ("#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
+                     "#include <linux/susfs_def.h>\n"
+                     "#endif // #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n")
+              s = once(s, "#include <asm/elf.h>\n", inc + "\n#include <asm/elf.h>\n", p)
+              wr(p, s)
+
+
+          def fix_super_include():
+              p = "fs/super.c"
+              s = rd(p)
+              if "<linux/susfs_def.h>" in s:
+                  return
+              s = once(s, '#include "internal.h"\n',
+                       INC_DEF + '#include "internal.h"\n\n'
+                       '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+                       'extern bool susfs_is_current_ksu_domain(void);\n'
+                       'extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n'
+                       '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n', p)
+              wr(p, s)
+
+
+          # LunarKnight has its own FAKE_UNAME block inside newuname() (bpfloader/netd see a 6.x release), so the
+          # context of the SUSFS uname hunk (memcpy -> up_read) no longer matches. The SUSFS hook goes where the
+          # patch puts it, right after the memcpy of utsname(); the vendor block stays after it, so the
+          # fake release for those daemons still wins over a SUSFS spoof.
+          NEWUNAME_DECL = ("#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+                           "extern struct static_key_false susfs_is_uname_spoof_buffer_set;\n"
+                           "extern void susfs_spoof_uname(struct new_utsname* tmp);\n"
+                           "#endif\n")
+          NEWUNAME_HOOK = ("#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+                           "\tif (static_branch_likely(&susfs_is_uname_spoof_buffer_set))\n"
+                           "\t\tsusfs_spoof_uname(&tmp);\n"
+                           "#endif\n")
+          NEWUNAME_RE = r"(?ms)^SYSCALL_DEFINE1\(newuname, struct new_utsname __user \*, name\)\n\{\n.*?^\}\n"
+
+
+          def newuname_body(s):
+              m = re.search(NEWUNAME_RE, s)
+              if not m:
+                  die("kernel/sys.c: SYSCALL_DEFINE1(newuname) not found")
+              return m
+
+
+          def fix_newuname():
+              p = "kernel/sys.c"
+              s = rd(p)
+              if "susfs_spoof_uname(&tmp)" in newuname_body(s).group(0):
+                  return
+              head = "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n{\n"
+              s = once(s, head, NEWUNAME_DECL + head, p)
+              m = newuname_body(s)
+              body = m.group(0)
+              anchor = "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
+              if body.count(anchor) != 1:
+                  die(f"{p}: newuname(): memcpy anchor found {body.count(anchor)} times (need 1)")
+              if body.index(anchor) > body.index("up_read(&uts_sem);"):
+                  die(f"{p}: newuname(): memcpy is after up_read (function layout changed)")
+              body = body.replace(anchor, anchor + NEWUNAME_HOOK)
+              wr(p, s[:m.start()] + body + s[m.end():])
+
+
+          # scripts/kallsyms.c (host tool, build-time hiding of KernelSU/SUSFS symbols, SUSFS_HIDE_KSU_SUSFS_SYMBOLS):
+          # LunarKnight's tool is newer than the stock 4.19 one the patch was made on (is_ignored_symbol() exists, symbol_valid()
+          # is elsewhere), so `patch` fuzzes the symbol_valid() hunk into the WRONG function. That section is cut out of the
+          # patch before `patch` runs (see the workflow step) and applied here by structure instead. The exact-name table
+          # is taken from the patch itself; on top of it every name containing ksu_ / susfs / nomount / kernelsu is hidden, so
+          # symbols of the BakaSU driver and NoMount that the table does not know are hidden too.
+          def apply_kallsyms_tool():
+              p = "scripts/kallsyms.c"
+              s = rd(p)
+              if "ksu_susfs_symbol_hide" in s:
+                  die(p + ": already patched")
+              sec = rd(os.environ["KALLSYMS_SECTION"])
+              names = re.findall(r'(?m)^\+\t\t"([^"\n]+)",$', sec)
+              if len(names) < 100 or len(set(names)) != len(names):
+                  die("scripts/kallsyms.c: symbol table in the SUSFS patch looks wrong (%d names)" % len(names))
+              table = ("/* KernelSU / SUSFS / NoMount symbols removed from kallsyms at build time (--ksu-susfs-symbol-hide).\n"
+                       " * Exact names come from the SUSFS patch; ksu_susfs_hidden() adds the name patterns. */\n"
+                       "static const char * const ksu_susfs_names[] = {\n"
+                       + "".join('\t"%s",\n' % n for n in names) + "\tNULL\n};\n\n"
+                       "static int ksu_susfs_hidden(const char *name)\n{\n"
+                       "\tconst char * const *p;\n\n"
+                       "\tfor (p = ksu_susfs_names; *p; p++)\n"
+                       "\t\tif (!strcmp(name, *p))\n\t\t\treturn 1;\n"
+                       '\treturn strstr(name, "ksu_") || strstr(name, "susfs") ||\n'
+                       '\t       strstr(name, "nomount") || strstr(name, "kernelsu");\n}\n\n')
+              s = once(s, "static void usage(void)\n{\n", "static int ksu_susfs_symbol_hide;\n\nstatic void usage(void)\n{\n", p)
+              s = once(s, '"[--base-relative] < in.map > out.S\\n"', '"[--base-relative] [--ksu-susfs-symbol-hide] < in.map > out.S\\n"', p)
+              s = once(s, "static int symbol_valid(const struct sym_entry *s)\n{\n\tconst char *name = sym_name(s);\n",
+                       table + "static int symbol_valid(const struct sym_entry *s)\n{\n\tconst char *name = sym_name(s);\n\n"
+                       "\tif (ksu_susfs_symbol_hide && ksu_susfs_hidden(name))\n\t\treturn 0;\n", p)
+              s = once(s, '\t\t\tif(strcmp(argv[i], "--all-symbols") == 0)\n\t\t\t\tall_symbols = 1;\n',
+                       '\t\t\tif(strcmp(argv[i], "--all-symbols") == 0)\n\t\t\t\tall_symbols = 1;\n'
+                       '\t\t\telse if (strcmp(argv[i], "--ksu-susfs-symbol-hide") == 0)\n\t\t\t\tksu_susfs_symbol_hide = 1;\n', p)
+              wr(p, s)
+              print("  kallsyms host tool patched (%d exact names + patterns)" % len(names))
+
+
+          INC_HUNK = r"(?m)^\+#include <linux/susfs_def\.h>"
+          KNOWN = {
+              "kernel/sys.c": [(r"susfs_spoof_uname", fix_newuname)],
+              "fs/namespace.c": [(INC_HUNK, fix_ns_include),
+                                 (r"(?m)^\+.*susfs_alloc_non_unshare_ksu_vfsmnt\((?:name|fc->source)", fix_ns_mount_alloc)],
+              "fs/proc/cmdline.c": [(r"susfs_spoof_cmdline_or_bootconfig", fix_cmdline)],
+              "fs/proc/task_mmu.c": [(INC_HUNK, fix_task_mmu_include)],
+              "fs/super.c": [(INC_HUNK, fix_super_include)],
+          }
+
+          rejs = subprocess.run(["find", ".", "-name", "*.rej"], capture_output=True, text=True).stdout.split()
+          rejs = sorted(p[2:-4] if p.startswith("./") else p[:-4] for p in rejs)
+          print("rejected files:", rejs or "none")
+
+          for f in rejs:
+              if f not in KNOWN:
+                  print(rd(f + ".rej"))
+                  die(f"unexpected reject in {f}")
+              hunks = [h for h in re.split(r"(?m)^(?=@@ )", rd(f + ".rej")) if h.startswith("@@ ")]
+              todo = []
+              for h in hunks:
+                  for pat, fn in KNOWN[f]:
+                      if re.search(pat, h):
+                          if fn not in todo:
+                              todo.append(fn)
+                          break
+                  else:
+                      print(h)
+                      die(f"{f}: rejected hunk is not one of the known ones (see above)")
+              for fn in todo:
+                  fn()
+                  print(f"re-applied {fn.__name__} ({f})")
+              os.remove(f + ".rej")
+              if os.path.exists(f + ".orig"):
+                  os.remove(f + ".orig")
+
+          # Dua varian fitur HIDE_KSU_SUSFS_SYMBOLS, tergantung patch:
+          #   build   : patch mengubah scripts/kallsyms.c + scripts/link-vmlinux.sh (simbol dibuang dari tabel kallsyms saat link)
+          #   runtime : patch mengubah kernel/kallsyms.c (s_show() menyaring /proc/kallsyms); filternya diperluas di bawah
+          HIDE_MODE = os.environ["SUSFS_HIDE_MODE"]
+          def extend_runtime_filter():
+              p = "kernel/kallsyms.c"
+              s = rd(p)
+              # filter bawaan SUSFS hanya cocok di AWAL nama; simbol seperti setup_ksu_cred / anon_ksu_ioctl /
+              # is_task_ksu_domain / do_ksu_adb_root_handle_execve lolos, begitu juga simbol driver NoMount
+              s = once(s, '\t\tif (susfs_starts_with(iter->name, "ksu_") ||\n',
+                       '\t\tif (strstr(iter->name, "_ksu_") ||\n\t\t\tstrstr(iter->name, "nomount") ||\n'
+                       '\t\t\tsusfs_starts_with(iter->name, "ksu_") ||\n', p)
+              if "#include <linux/string.h>" not in s:
+                  s = once(s, "#include <linux/compiler.h>\n", "#include <linux/compiler.h>\n#include <linux/string.h>\n", p)
+              wr(p, s)
+              print("  kernel/kallsyms.c runtime filter extended")
+          if HIDE_MODE == "build":
+              apply_kallsyms_tool()
+          elif HIDE_MODE == "runtime":
+              extend_runtime_filter()
+          else:
+              die("SUSFS_HIDE_MODE must be build or runtime")
+
+          # ---- final consistency check (each marker is checked in its own scope) ------------------
+          ns = rd("fs/namespace.c")
+          for m in ("<linux/susfs_def.h>", "#define CL_COPY_MNT_NS", "susfs_alloc_non_unshare_ksu_vfsmnt(const char *name)",
+                    "susfs_alloc_unshare_ksu_vfsmnt(const char *name, int old_mnt_id)"):
+              if m not in ns:
+                  die(f"fs/namespace.c: missing {m!r} after fix")
+          fn, mm = mnt_alloc_site(ns)
+          for m in ("susfs_alloc_non_unshare_ksu_vfsmnt(", "susfs_is_current_ksu_domain()", "bypass_orig_flow:", "alloc_vfsmnt("):
+              if m not in mm.group(1):
+                  die(f"fs/namespace.c: {fn}() is missing {m!r} after fix")
+          if mm.group(1).index("bypass_orig_flow:") < mm.group(1).index("alloc_vfsmnt("):
+              die(f"fs/namespace.c: {fn}(): bypass_orig_flow label is before alloc_vfsmnt()")
+          if "susfs_is_current_ksu_domain()" not in re.search(r"(?m)^static int mnt_alloc_group_id\(.*?^\}\n", ns, re.S | re.M).group(0):
+              die("fs/namespace.c: mnt_alloc_group_id() hunk missing")
+          sysc = rd("kernel/sys.c")
+          nu = newuname_body(sysc).group(0)
+          if "susfs_spoof_uname(&tmp)" not in nu or nu.index("susfs_spoof_uname(&tmp)") > nu.index("up_read(&uts_sem)") \
+                  or nu.index("susfs_spoof_uname(&tmp)") < nu.index("memcpy(&tmp, utsname()"):
+              die("kernel/sys.c: SUSFS uname hook is not between memcpy() and up_read() in newuname()")
+          if "extern void susfs_spoof_uname(struct new_utsname* tmp);" not in sysc:
+              die("kernel/sys.c: susfs_spoof_uname declaration missing")
+          # hunk yang diterima `patch` dengan fuzz: pastikan mendarat di dalam fungsi yang benar
+          def in_func(path, start_re, needle):
+              s = rd(path)
+              m = re.search(start_re + r".*?^\}\n", s, re.S | re.M)
+              if not m or needle not in m.group(0):
+                  die(f"{path}: '{needle}' is not inside the function matched by {start_re}")
+
+
+          in_func("mm/memory.c", r"^int __access_remote_vm\(", "SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))")
+          in_func("fs/proc/task_mmu.c", r"^show_map_vma\(", "susfs_open_redirect_spoof_show_map_vma_srcu(")
+          checks = {
+              "fs/Makefile": ["obj-$(CONFIG_KSU_SUSFS) += susfs.o"],
+              "fs/proc/cmdline.c": ["susfs_spoof_cmdline_or_bootconfig"],
+              "fs/proc/task_mmu.c": ["<linux/susfs_def.h>"],
+              "fs/super.c": ["<linux/susfs_def.h>", "susfs_is_current_ksu_domain"],
+          }
+          for f, marks in checks.items():
+              s = rd(f)
+              for m in marks:
+                  if m not in s:
+                      die(f"{f}: missing {m!r} after fix")
+          if HIDE_MODE == "runtime":
+              kk = rd("kernel/kallsyms.c")
+              if 'strstr(iter->name, "_ksu_")' not in kk or 'strstr(iter->name, "nomount")' not in kk:
+                  die("kernel/kallsyms.c: extended hide filter missing")
+          ks = rd("scripts/kallsyms.c") if HIDE_MODE == "build" else ""
+          if HIDE_MODE == "build":
+              sv = re.search(r"(?ms)^static int symbol_valid\(.*?^\}\n", ks)
+              if not sv or "ksu_susfs_hidden(name)" not in sv.group(0):
+                  die("scripts/kallsyms.c: hide check is not inside symbol_valid()")
+              iv = re.search(r"(?ms)^static bool is_ignored_symbol\(.*?^\}\n", ks)
+              if iv and "ksu_susfs" in iv.group(0):
+                  die("scripts/kallsyms.c: hide check landed in is_ignored_symbol()")
+              if '--ksu-susfs-symbol-hide' not in ks or ks.count("ksu_susfs_symbol_hide = 1") != 1:
+                  die("scripts/kallsyms.c: option parsing missing")
+              lv = rd("scripts/link-vmlinux.sh")
+              if "--ksu-susfs-symbol-hide" not in lv:
+                  die("scripts/link-vmlinux.sh: --ksu-susfs-symbol-hide missing (SUSFS hunk not applied)")
+          print("SUSFS patch completed (rejects re-applied: %s)" % (", ".join(rejs) or "none"))
+          PYEOF
+          cat > "$RUNNER_TEMP/split.py" <<'PYEOF'
+          import re, sys
+          src, main, ks = sys.argv[1:]
+          parts = re.split(r"(?m)^(?=diff --git )", open(src, encoding="utf-8").read())
+          tool = [p for p in parts if p.startswith("diff --git a/scripts/kallsyms.c ")]
+          rt = [p for p in parts if p.startswith("diff --git a/kernel/kallsyms.c ")]
+          if len(tool) == 1 and not rt:
+              open(main, "w", encoding="utf-8").write("".join(p for p in parts if p is not tool[0]))
+              open(ks, "w", encoding="utf-8").write(tool[0])
+              print("build")
+          elif not tool and len(rt) == 1:
+              open(main, "w", encoding="utf-8").write("".join(parts))
+              open(ks, "w", encoding="utf-8").write("")
+              print("runtime")
+          else:
+              sys.exit("::error::patch SUSFS harus punya tepat satu dari scripts/kallsyms.c (build) atau kernel/kallsyms.c (runtime): %d/%d" % (len(tool), len(rt)))
+          PYEOF
+          HIDE_MODE="$(python3 "$RUNNER_TEMP/split.py" "$SUSFS_DIR/susfs.patch" "$SUSFS_DIR/main.patch" "$SUSFS_DIR/kallsyms.patch")"
+          echo "SUSFS_HIDE_MODE=$HIDE_MODE" >> "$GITHUB_ENV"
+          echo "hide-symbols SUSFS: varian $HIDE_MODE"
+          set +e
+          patch -p1 --no-backup-if-mismatch < "$SUSFS_DIR/main.patch" | tee "$SUSFS_DIR/patch.log"
+          set -e
+          # fuzz hanya boleh pada file yang sudah dikenal
+          BAD=$(awk '/^patching file/{f=$3} /with fuzz/{print f}' "$SUSFS_DIR/patch.log" | sort -u | grep -vE '^(fs/Makefile|fs/proc/task_mmu.c|mm/memory.c)$' || true)
+          [ -z "$BAD" ] || { echo "::error::fuzz pada file tak dikenal: $BAD"; exit 1; }
+          SUSFS_HIDE_MODE="$HIDE_MODE" KALLSYMS_SECTION="$SUSFS_DIR/kallsyms.patch" python3 "$RUNNER_TEMP/fix_rejects.py"
+          [ -z "$(find . -name '*.rej' -o -name '*.orig' | head -n1)" ] || { echo "::error::masih ada .rej/.orig"; exit 1; }
+          grep -q '^#define SUSFS_VERSION "'"$SUSFS_EXPECT_SERIES" include/linux/susfs.h \
+            || { echo "::error::versi SUSFS bukan seri $SUSFS_EXPECT_SERIES"; grep SUSFS_VERSION include/linux/susfs.h; exit 1; }
+          if [ "$SUSFS_VARIANT_LABEL" = "GKI" ]; then sed -i 's/"NON-GKI"/"GKI"/g' include/linux/susfs.h; fi
+          grep -E 'define SUSFS_(VERSION|VARIANT)' include/linux/susfs.h
+          echo "SUSFS_VER=$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' include/linux/susfs.h | head -n1)" >> "$GITHUB_ENV"
+
+      - name: Hook inline (skrip SUSFS + penyesuaian BakaSU)
+        run: |
+          set -euo pipefail
+          cd lk
+          bash "$SUSFS_DIR/hook.sh" 2>&1 | tee "$SUSFS_DIR/hook.log"
+          if grep -Eiq 'patch failed|failed|Warning: .*KernelSU' "$SUSFS_DIR/hook.log"; then
+            echo "::error::skrip hook melaporkan masalah"; exit 1
+          fi
+          for f in fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c security/selinux/hooks.c kernel/reboot.c kernel/sys.c; do
+            grep -q "$f Patched" "$SUSFS_DIR/hook.log" || { echo "::error::hook $f tidak terpasang"; exit 1; }
+          done
+          # BakaSU: ksu_handle_sys_read(fd, &buf, &count) dan pesan setresuid tanpa '\\n' ganda
+          sed -i 's|extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd);|extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);|' fs/read_write.c
+          sed -i 's|^\t\tksu_handle_sys_read(fd);$|\t\tksu_handle_sys_read(fd, \&buf, \&count);|' fs/read_write.c
+          sed -i 's|handle_setresuid()\\\\n");|handle_setresuid()\\n");|' kernel/sys.c
+          must() { [ "$(grep -cF -- "$2" "$1")" -ge 1 ] || { echo "::error::$1: hook hilang -> $2"; exit 1; }; }
+          must fs/exec.c 'ksu_handle_execveat_sucompat('
+          must fs/exec.c 'ksu_handle_execveat('
+          must fs/exec.c 'ksu_handle_post_execveat_sucompat('
+          must fs/open.c 'ksu_handle_faccessat('
+          must fs/read_write.c 'ksu_handle_sys_read(fd, &buf, &count);'
+          must fs/read_write.c 'int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);'
+          must fs/stat.c 'ksu_handle_stat('
+          must fs/stat.c 'ksu_handle_vfs_fstat('
+          must drivers/input/input.c 'ksu_handle_input_handle_event('
+          must security/selinux/hooks.c 'security_secctx_to_secid("u:r:su:s0"'
+          must kernel/reboot.c 'ksu_handle_sys_reboot('
+          must kernel/sys.c 'ksu_handle_setresuid('
+          [ "$(grep -c 'ksu_handle_sys_read(fd);' fs/read_write.c)" = 0 ] || { echo "::error::sisa panggilan sys_read lama"; exit 1; }
+          ! grep -q 'handle_setresuid()\\\\n' kernel/sys.c || { echo "::error::sisa '\\\\n' ganda di sys.c"; exit 1; }
+
+      - name: Ekspor simbol SELinux (untuk selinux_hide BakaSU)
+        run: |
+          set -euo pipefail
+          cd lk
+          python3 - <<'PYEOF'
+          import sys
+          def die(m):
+              print("::error::" + m); sys.exit(1)
+          def edit(path, subs):
+              s = open(path).read()
+              for old, new, n in subs:
+                  c = s.count(old)
+                  if c != n:
+                      die(f"{path}: '{old}' ditemukan {c}x, seharusnya {n}x")
+                  s = s.replace(old, new)
+              open(path, "w").write(s)
+          edit("security/selinux/selinuxfs.c", [
+              ("static ssize_t (*const write_op[])(struct file *, char *, size_t) = {",
+               "ssize_t (*const write_op[])(struct file *, char *, size_t) = {", 1),
+              ("static const struct file_operations sel_handle_status_ops = {",
+               "const struct file_operations sel_handle_status_ops = {", 1)])
+          edit("security/selinux/ss/services.c", [
+              ("static void security_dump_masked_av(", "void security_dump_masked_av(", 1),
+              ("static void context_struct_compute_av(", "void context_struct_compute_av(", 2)])
+          edit("security/selinux/hooks.c", [
+              ("static int inode_doinit_with_dentry(struct inode *inode, struct dentry *opt_dentry)",
+               "int inode_doinit_with_dentry(struct inode *inode, struct dentry *opt_dentry)", 2)])
+          print("[OK] simbol SELinux diekspor")
+          PYEOF
+          make -s -f - SRC="$PWD" <<'MKEOF'
+          srctree := $(SRC)
+          VERSION := 4
+          PATCHLEVEL := 19
+          REPO_NAME := BakaSU
+          CONFIG_KSU := y
+          CONFIG_KSU_SUSFS := y
+          include $(SRC)/drivers/kernelsu/tools/inline_hook_check.mk
+          include $(SRC)/drivers/kernelsu/tools/susfs_compat.mk
+          include $(SRC)/drivers/kernelsu/tools/static_export_check.mk
+          all: ; @echo "[OK] cek hook + ekspor BakaSU lulus"
+          MKEOF
+
+      - name: Integrasi NoMount
+        run: |
+          set -euo pipefail
+          cd lk
+          case "$NM_BRANCH" in
+            master) NM_MIN="$NOMOUNT_MIN_MASTER" ;;
+            dev)    NM_MIN="$NOMOUNT_MIN_DEV" ;;
+            *) echo "::error::branch NoMount harus master atau dev"; exit 1 ;;
+          esac
+          git clone -q -b "$NM_BRANCH" "$NOMOUNT_REPO" NoMount
+          sh NoMount/kernel/setup.sh "$NM_BRANCH"
+          test -d fs/nomount && test -f fs/nomount/Kconfig
+          grep -q nomount fs/Makefile && grep -q nomount fs/Kconfig
+          # NoMount dev (commit "skip bounds sanitizer for payload buffer", >= 2.3.1-858) memakai __no_sanitize_undefined,
+          # sedangkan kernel 4.19 belum mendefinisikannya -> "unknown type name". clang punya atribut yang sama
+          # (no_sanitize("undefined")), jadi dipetakan ke situ (niat NoMount tetap jalan), bukan dikosongkan.
+          if grep -rq '__no_sanitize_undefined' fs/nomount && ! grep -rq 'define[[:space:]]\+__no_sanitize_undefined' include/linux; then
+            for f in $(grep -rl '__no_sanitize_undefined' fs/nomount); do
+              { printf '%s\n' '#ifndef __no_sanitize_undefined' '#define __no_sanitize_undefined __attribute__((no_sanitize("undefined")))' '#endif'; cat "$f"; } > "$f.tmp" && mv "$f.tmp" "$f"
+              echo "::notice::NoMount: __no_sanitize_undefined tidak ada di kernel 4.19 -> dipetakan ke atribut clang di $f"
+            done
+          fi
+          cd NoMount
+          [ "$(git rev-parse --abbrev-ref HEAD)" = "$NM_BRANCH" ] || { echo "::error::NoMount tidak berada di branch $NM_BRANCH"; exit 1; }
+          # versi = versi modul (module.prop) + jumlah commit; NOMOUNT_BASE_VERSION (2 digit, protokol) tercetak di objek kernel
+          NM_COUNT="$(git rev-list --count HEAD)"
+          NM_TAG="$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -n1 | tr -d '\r')"
+          NM_BASE="$(sed -n 's/^#define NOMOUNT_BASE_VERSION "\([0-9]*\)"/\1/p' kernel/src/nomount.h | head -n1)"
+          [ -n "$NM_TAG" ] || { echo "::error::versi NoMount tidak terbaca dari module/module.prop"; exit 1; }
+          [ -n "$NM_BASE" ] && [ "${#NM_BASE}" = 2 ] || { echo "::error::NOMOUNT_BASE_VERSION tidak terbaca / formatnya berubah"; exit 1; }
+          NM_VER="$NM_TAG-$NM_COUNT"
+          [ "$(printf '%s\n' "$NOMOUNT_MIN_VERSION" "$NM_TAG" | sort -V | head -n1)" = "$NOMOUNT_MIN_VERSION" ] \
+            || { echo "::error::NoMount $NM_BRANCH = $NM_VER, versi modul harus minimal $NOMOUNT_MIN_VERSION"; exit 1; }
+          [ "$NM_COUNT" -ge "$NM_MIN" ] \
+            || { echo "::error::NoMount $NM_BRANCH = $NM_VER, minimal $NOMOUNT_MIN_VERSION-$NM_MIN"; exit 1; }
+          { echo "NM_COUNT=$NM_COUNT"; echo "NM_BASE=$NM_BASE"; echo "NM_VER=$NM_VER"; } >> "$GITHUB_ENV"
+          echo "NoMount $NM_BRANCH @ $(git log -1 --format='%h %cd') -> $NM_VER (minimal $NOMOUNT_MIN_VERSION-$NM_MIN, ok)"
+
+      - name: Backport path_umount
+        run: |
+          set -euo pipefail
+          cd lk
+          python3 - <<'PYEOF'
+          import re, sys
+          from pathlib import Path
+
+          def die(m):
+              print("::error::" + m)
+              sys.exit(1)
+
+          ns, ih = Path("fs/namespace.c"), Path("fs/internal.h")
+          if not ns.is_file() or not ih.is_file():
+              die("fs/namespace.c atau fs/internal.h tidak ditemukan")
+          src = ns.read_text()
+
+          def pat(n):
+              return rf"(?m)^[ \t]*(?:static[ \t]+)?int[ \t]+{n}[ \t]*\([^;{{}}]*\)[ \t\r\n]*\{{"
+
+          has_can = re.search(pat("can_umount"), src) is not None
+          has_path = re.search(pat("path_umount"), src) is not None
+          blocks = []
+          if not has_can:
+              blocks.append(r'''static int can_umount(const struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+
+          	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+          		return -EINVAL;
+          	if (!may_mount())
+          		return -EPERM;
+          	if (path->dentry != path->mnt->mnt_root)
+          		return -EINVAL;
+          	if (!check_mnt(mnt))
+          		return -EINVAL;
+          	if (mnt->mnt.mnt_flags & MNT_LOCKED)
+          		return -EINVAL;
+          	if (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+          		return -EPERM;
+          	return 0;
+          }''')
+          if not has_path:
+              blocks.append(r'''int path_umount(struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+          	int ret;
+
+          	ret = can_umount(path, flags);
+          	if (!ret)
+          		ret = do_umount(mnt, flags);
+
+          	/* Do not use path_put(): it would clear mnt_expiry_mark. */
+          	dput(path->dentry);
+          	mntput_no_expire(mnt);
+          	return ret;
+          }''')
+
+          if blocks:
+              anchor = None
+              if not has_can and has_path:
+                  anchor = re.search(r"(?m)^int[ \t]+path_umount\s*\(", src)
+              else:
+                  for a in (r"(?m)^static bool is_mnt_ns_file\s*\(", r"(?m)^SYSCALL_DEFINE2\(umount,"):
+                      anchor = re.search(a, src)
+                      if anchor:
+                          break
+              if anchor is None:
+                  die("anchor di fs/namespace.c tidak ditemukan")
+              if "static int do_umount(" not in src or src.index("static int do_umount(") > anchor.start():
+                  die("do_umount tidak ada sebelum titik sisip")
+              src = src[:anchor.start()] + "\n".join(["\n".join(blocks), "", ""]) + src[anchor.start():]
+              ns.write_text(src)
+              print("[+] path_umount ditambahkan ke fs/namespace.c")
+
+          for n in ("can_umount", "path_umount"):
+              c = len(re.findall(pat(n), ns.read_text()))
+              if c != 1:
+                  die(f"definisi {n} harus tepat satu, ditemukan {c}")
+
+          h = ih.read_text()
+          proto = r"(?m)^int[ \t]+path_umount\s*\(struct path \*path, int flags\);\s*$"
+          if not re.search(proto, h):
+              m = re.search(r"(?m)^extern void __init mnt_init\(void\);\s*$", h)
+              if m:
+                  ih.write_text(h[:m.end()] + "\nint path_umount(struct path *path, int flags);" + h[m.end():])
+              else:
+                  print("[!] prototype tidak ditambahkan ke internal.h (tidak wajib untuk link)")
+          print("[OK] path_umount siap")
+          PYEOF
+
+      - name: Neutron clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/neutron" && cd "$HOME/neutron"
+          bash <(curl -fsSL https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman) -S
+          "$HOME/neutron/bin/clang" --version | head -n1
+          echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
+
+      - name: Konfigurasi kernel
+        run: |
+          set -euo pipefail
+          cd lk
+          M="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
+          echo "M=$M" >> "$GITHUB_ENV"
+          make $M "$DEFCONFIG"
+          C=scripts/config
+          $C --file out/.config --set-str LOCALVERSION "$LOCALVERSION_TAG" -d LOCALVERSION_AUTO \
+             -e KSU -d KSU_DEBUG -d KSU_MANUAL_HOOK -d KSU_TRACEPOINT_HOOK -e KSU_SUSFS \
+             -e KSU_MULTI_MANAGER_SUPPORT \
+             -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME \
+             -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+             -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP -e KSU_SUSFS_PRIORITY_UID_FILTER \
+             -e NOMOUNT -e TMPFS_XATTR -e TMPFS_POSIX_ACL \
+             -e AUDIT
+          make $M olddefconfig
+          echo "Opsi debug yang aktif:"
+          grep -E '^CONFIG_(DEBUG_|SCHED_DEBUG)' out/.config || true
+          for c in KSU KSU_SUSFS KSU_MULTI_MANAGER_SUPPORT KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
+                   KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+                   KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP \
+                   KSU_SUSFS_PRIORITY_UID_FILTER NOMOUNT KALLSYMS THREAD_INFO_IN_TASK OVERLAY_FS \
+                   TMPFS_XATTR TMPFS_POSIX_ACL SECURITY_SELINUX AUDIT; do
+            grep -qx "CONFIG_$c=y" out/.config || { echo "::error::CONFIG_$c tidak aktif"; grep "CONFIG_$c[= ]" out/.config || true; exit 1; }
+          done
+          for c in KSU_MANUAL_HOOK KSU_TRACEPOINT_HOOK KSU_DEBUG; do
+            ! grep -qx "CONFIG_$c=y" out/.config || { echo "::error::CONFIG_$c seharusnya mati"; exit 1; }
+          done
+          grep -qx "CONFIG_LOCALVERSION=\"$LOCALVERSION_TAG\"" out/.config || { echo "::error::LOCALVERSION salah"; exit 1; }
+          grep -q '^# CONFIG_LOCALVERSION_AUTO is not set' out/.config || { echo "::error::LOCALVERSION_AUTO aktif"; exit 1; }
+          # preinit BakaSU membutuhkan UAPI header terpasang di out/usr/include
+          make $M headers_install
+          [ -f out/usr/include/linux/unistd.h ] || { echo "::error::headers_install gagal"; exit 1; }
+          echo "[OK] konfigurasi lengkap"
+
+      - name: Audit pemanggil fitur SUSFS (hook sungguhan, bukan hanya supercall)
+        working-directory: lk
+        run: |
+          # tiap fitur SUSFS harus punya hook di source kernel di luar fs/susfs.c (ENABLE_LOG = saklar log di susfs.c;
+          # HIDE_KSU_SUSFS_SYMBOLS dicek terpisah menurut varian build/runtime)
+          fail=0
+          for f in SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT SUS_MAP \
+                   PRIORITY_UID_FILTER; do
+            callers="$(grep -rl "CONFIG_KSU_SUSFS_$f" --include='*.c' fs kernel security mm drivers/input 2>/dev/null \
+                       | grep -v '^fs/susfs\.c$' | tr '\n' ' ' || true)"
+            echo "$f: ${callers:-<KOSONG>}"
+            [ -n "$callers" ] || { echo "::error::fitur SUSFS_$f tidak punya hook di source kernel"; fail=1; }
+          done
+          if [ "$SUSFS_HIDE_MODE" = build ]; then
+            if grep -q 'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS' scripts/link-vmlinux.sh && grep -q 'ksu_susfs_symbol_hide' scripts/kallsyms.c; then
+              echo "HIDE_KSU_SUSFS_SYMBOLS: scripts/link-vmlinux.sh + scripts/kallsyms.c"
+            else
+              echo "::error::HIDE_KSU_SUSFS_SYMBOLS tidak terpasang di scripts/link-vmlinux.sh / scripts/kallsyms.c"; fail=1
+            fi
+          else
+            if grep -q 'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS' kernel/kallsyms.c && grep -q 'strstr(iter->name, "nomount")' kernel/kallsyms.c; then
+              echo "HIDE_KSU_SUSFS_SYMBOLS: kernel/kallsyms.c (filter runtime)"
+            else
+              echo "::error::HIDE_KSU_SUSFS_SYMBOLS tidak terpasang di kernel/kallsyms.c"; fail=1
+            fi
+          fi
+          [ "$fail" = 0 ]
+
+      - name: Audit integrasi (kompilasi, simbol, hide-symbols)
+        working-directory: lk
+        run: |
+          # Build utama memakai KCFLAGS_BASE (-Wno-error dst.) untuk kernel vendor lama + clang baru. Agar hook/integrasi tidak
+          # ikut "tersembunyi", semua .c kernel yang disentuh patch/hook (daftar otomatis dari git) + fs/susfs.o + BakaSU +
+          # NoMount dikompilasi dulu dengan peringatan implicit-declaration aktif (CFLAGS_KERNEL dipasang SETELAH ccflags-y
+          # BakaSU). Implicit declaration milik integrasi/BakaSU = gagal di sini (BakaSU diperbaiki otomatis bila hanya kurang include/prototipe); lalu cek link dini simbol integrasi.
+          export KCFLAGS="$KCFLAGS_BASE"
+          set -o pipefail
+          OBJS="$(git status --porcelain | awk '$1 ~ /M/ && $2 ~ /\.c$/ && $2 !~ /^scripts\// {sub(/\.c$/,".o",$2); print $2}')"
+          [ -n "$OBJS" ] || { echo "::error::tidak ada file .c yang berubah di tree kernel (patch tidak terpasang?)"; exit 1; }
+          echo "objek yang diaudit: $(echo $OBJS | wc -w) file hasil patch + fs/susfs.o + drivers/kernelsu + fs/nomount"
+          # Target make per objek: folder tanpa Makefile/Kbuild (mis. security/selinux/ss/, objeknya didaftarkan Makefile
+          # induk sebagai ss/services.o) tidak bisa jadi target sendiri -> bangun folder induk terdekat yang punya Makefile.
+          # Objek lain di folder yang sudah jadi target folder dibuang dari daftar (hindari kompilasi ganda paralel).
+          DIRS=""
+          for o in $OBJS; do
+            d="$(dirname "$o")"
+            while [ ! -f "$d/Makefile" ] && [ ! -f "$d/Kbuild" ]; do d="$(dirname "$d")"; done
+            [ "$d" = "$(dirname "$o")" ] || case " $DIRS " in *" $d/ "*) ;; *) DIRS="$DIRS $d/" ;; esac
+          done
+          TARGETS="$DIRS"
+          for o in $OBJS; do
+            d="$(dirname "$o")"
+            while [ ! -f "$d/Makefile" ] && [ ! -f "$d/Kbuild" ]; do d="$(dirname "$d")"; done
+            [ "$d" = "$(dirname "$o")" ] || continue
+            case " $DIRS " in *" $d/ "*) continue ;; esac
+            TARGETS="$TARGETS $o"
+          done
+          TARGETS="$(echo $TARGETS)"
+          echo "target kompilasi: $TARGETS"
+          make $M -j"$(nproc)" prepare scripts 2>&1 | tail -n 3
+          # generated/compile.h hanya dibuat aturan init/Makefile (saat init/version.o dibangun), sedangkan BakaSU core/init.c
+          # meng-include-nya. Kbuild tidak menjamin init/ lebih dulu dari drivers/ -> buat eksplisit lewat aturan asli kernel.
+          make $M -j"$(nproc)" init/version.o 2>&1 | tail -n 3
+          [ -f out/include/generated/compile.h ] || { echo "::error::include/generated/compile.h tidak terbentuk"; exit 1; }
+          # Catatan: make dijalankan dengan O=out, jadi path di log berawalan "../" (mis. ../drivers/kernelsu/...).
+          # Semua implicit declaration BakaSU WAJIB beres, tidak ada yang disembunyikan. audit_decl.py (di bawah):
+          #  - header BakaSU yang mendeklarasikan fungsi tapi belum di-include -> #include ditambahkan
+          #  - fungsi kernel (mis. mnt_want_write) tanpa header -> #include <linux/...> ditambahkan
+          #  - fungsi BakaSU non-static tanpa header sama sekali -> extern dari tanda tangan DEFINISInya
+          #  - deklarasi tertutup #ifdef CONFIG_* dinilai terhadap out/.config
+          # Semua perbaikan dicatat sebagai ::notice::, kompilasi ulang, lalu dicek lagi; sisanya gagal dengan diagnosis.
+          audit_make() {
+            local rc=0
+            make -k $M -j"$(nproc)" CFLAGS_KERNEL="-Wimplicit-function-declaration" $TARGETS fs/susfs.o drivers/kernelsu/ fs/nomount/ > ../audit.log 2>&1 || rc=$?
+            if [ "$rc" != 0 ]; then
+              # jangan hanya 30 baris terakhir: error asli biasanya tergulung jauh di atas "make: *** Error 2"
+              echo "::group::audit.log - konteks error pertama (make exit $rc)"
+              grep -n -m8 -B3 -A8 -E "error:|undefined reference|No rule to make" ../audit.log || true
+              echo "::endgroup::"
+              grep -E "error:|undefined reference|No rule to make|\*\*\* \[" ../audit.log | head -25 | sed 's/^/::error::audit make: /' || true
+              echo "::error::kompilasi audit gagal (make exit $rc) - lihat ::error:: di atas"
+              return "$rc"
+            fi
+            tail -n 30 ../audit.log
+          }
+          cat > "$RUNNER_TEMP/audit_decl.py" <<'PY'
+          import os, re, sys
+
+          LOG = '../audit.log'
+          ROOT = 'drivers/kernelsu'   # symlink -> ../KernelSU/kernel
+          KDIRS = [('include/linux', 'linux'), ('arch/arm64/include/asm', 'asm')]   # header kernel yang boleh di-include
+          INTEG = re.compile(r'susfs|ksu|nomount|path_umount|filename_lookup')
+          RX = re.compile(r"^(?:\.\./)?(\S+?):(\d+):\d+: warning: (?:implicit declaration of|call to undeclared) function '([A-Za-z0-9_]+)'", re.M)
+
+          def is_own(f):
+              return f.startswith('drivers/kernelsu/') or f.startswith('KernelSU/')
+
+          def read(p):
+              with open(p, errors='replace') as fh:
+                  return fh.read()
+
+          CFG = {}
+          for _p in ('out/.config', '.config'):
+              if os.path.exists(_p):
+                  for l in read(_p).splitlines():
+                      m = re.match(r'CONFIG_(\w+)=(.*)', l)
+                      if m:
+                          CFG[m.group(1)] = m.group(2)
+                  break
+
+          def cfg_on(name):
+              if not name.startswith('CONFIG_'):
+                  raise ValueError(name)
+              if not CFG:
+                  raise ValueError('tanpa .config')
+              return CFG.get(name[7:]) in ('y', 'm')
+
+          def vcode(a, b, c):
+              return (int(a) << 16) + (int(b) << 8) + min(int(c), 255)
+
+          def ev(expr):
+              # guard versi kernel, mis. LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+              e = re.sub(r'KERNEL_VERSION\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)',
+                         lambda m: str(vcode(*m.groups())), expr)
+              e = re.sub(r'\bLINUX_VERSION_CODE\b', str(vcode(*os.environ['KERNEL_BASE'].split('.'))), e)
+              e = re.sub(r'IS_ENABLED\(\s*(\w+)\s*\)', lambda m: str(cfg_on(m.group(1))), e)
+              e = re.sub(r'defined\s*\(\s*(\w+)\s*\)|defined\s+(\w+)', lambda m: str(cfg_on(m.group(1) or m.group(2))), e)
+              e = e.replace('&&', ' and ').replace('||', ' or ')
+              e = re.sub(r'!(?!=)', ' not ', e)
+              if re.sub(r'\b(True|False|and|or|not|\d+)\b|[<>=!]=|[<>]|[()\s]', '', e):
+                  raise ValueError(expr)
+              return bool(eval(e))
+
+          def guards(text, pos):
+              """Daftar kondisi #if yang membungkus posisi pos (include-guard diabaikan)."""
+              st = []
+              lines = text[:pos].splitlines()
+              for i, line in enumerate(lines):
+                  m = re.match(r'#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)', line.strip())
+                  if not m:
+                      continue
+                  k, rest = m.group(1), re.sub(r'(//.*|/\*.*)$', '', m.group(2)).strip()
+                  if k in ('if', 'ifdef', 'ifndef'):
+                      nxt = lines[i + 1].strip() if i + 1 < len(lines) else ''
+                      if k == 'ifndef' and re.match(r'#\s*define\s+' + re.escape(rest) + r'\b', nxt):
+                          st.append(None)
+                      elif k == 'if':
+                          st.append({'txt': f'#if {rest}', 'expr': rest, 'neg': False})
+                      else:
+                          st.append({'txt': f'#{k} {rest}', 'expr': f'defined({rest})', 'neg': k == 'ifndef'})
+                  elif k == 'elif' and st and st[-1] is not None:
+                      st[-1] = {'txt': f'#elif {rest} (setelah {st[-1]["txt"]})', 'expr': None, 'neg': False}
+                  elif k == 'else' and st and st[-1] is not None:
+                      g = st[-1]
+                      st[-1] = {'txt': f'#else (setelah {g["txt"]})', 'expr': g['expr'], 'neg': not g['neg']}
+                  elif k == 'endif' and st:
+                      st.pop()
+              return [g for g in st if g]
+
+          def state(gs):
+              """True = terlihat compiler (sesuai .config), False = tertutup, None = tidak bisa ditentukan."""
+              res = True
+              for g in gs:
+                  if g['expr'] is None:
+                      res = None
+                      continue
+                  try:
+                      v = ev(g['expr']) != g['neg']
+                  except Exception:
+                      res = None
+                      continue
+                  if not v:
+                      return False
+              return res
+
+          def gtxt(gs):
+              return ' && '.join(g['txt'] for g in gs) if gs else '-'
+
+          def walk(root, ext):
+              for d, _, fs in os.walk(root, followlinks=True):
+                  for n in sorted(fs):
+                      if n.endswith(ext):
+                          yield os.path.join(d, n)
+
+          def decl_re(fn):
+              return re.compile(r'^[ \t]*(?:extern[ \t]+)?(?!return\b|else\b)[A-Za-z_][\w \t\*]*?[ \t\*]'
+                                + re.escape(fn) + r'[ \t]*\([^;{]*\)[ \t]*;', re.M)
+
+          def find_decls(fn):
+              """-> [(path, nama_include, guards)] ; BakaSU dulu, lalu header kernel."""
+              pat, own, ker = decl_re(fn), [], []
+              for h in walk(ROOT, '.h'):
+                  t = read(h); m = pat.search(t)
+                  if m:
+                      own.append((h, None, guards(t, m.start())))
+              for d, pref in KDIRS:
+                  if not os.path.isdir(d):
+                      continue
+                  for h in walk(d, '.h'):
+                      t = read(h); m = pat.search(t)
+                      if m:
+                          ker.append((h, pref + h[len(d):], guards(t, m.start())))
+              return own, ker
+
+          def find_defs(fn):
+              pat = re.compile(r'^((?:[A-Za-z_]\w*[ \t\*\n]+)+?[\*]*)' + re.escape(fn) + r'[ \t]*\(([^;{)]*)\)[ \t]*\n?[ \t]*\{', re.M)
+              out = []
+              for p in walk(ROOT, '.c'):
+                  t = read(p); m = pat.search(t)
+                  if m:
+                      ret = ' '.join(m.group(1).split()).replace(' *', ' *')
+                      out.append((p, ret, ' '.join(m.group(2).split()), guards(t, m.start())))
+              return out
+
+          def includes(text):
+              return [(m.start(), m.end(), m.group(1)) for m in re.finditer(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', text, re.M)]
+
+          def insert_after_includes(text, line, use_line):
+              # deklarasi harus berada SEBELUM baris pemakaian dan di luar #if yang tidak aktif
+              inc = [i for i in includes(text)
+                     if text.count('\n', 0, i[0]) + 1 < use_line and state(guards(text, i[0])) is True]
+              if not inc:
+                  return line + text
+              end = inc[-1][1]
+              pos = text.index('\n', end) + 1 if '\n' in text[end:] else len(text)
+              return text[:pos] + line + text[pos:]
+
+          def main():
+              log = read(LOG)
+              hits = sorted(set(RX.findall(log)))
+              bad, patched, patched_files, own = False, 0, set(), {}
+              for f, ln, fn in hits:
+                  if is_own(f):
+                      own.setdefault((f, fn), ln)
+                  elif INTEG.search(fn):
+                      print(f'::error::{f}:{ln}: fungsi integrasi tanpa deklarasi: {fn}')
+                      bad = True
+              for (f, fn), ln in sorted(own.items()):
+                  src = f if os.path.exists(f) else os.path.join('KernelSU', f)
+                  text = read(src)
+                  inc = {i[2] for i in includes(text)}
+                  base = {os.path.basename(i) for i in inc}
+                  d_own, d_ker = find_decls(fn)
+                  tag = f'BakaSU {f}:{ln}: {fn}()'
+
+                  if d_own:
+                      vis = [(h, g) for h, _, g in d_own if state(g) is True]
+                      if not vis:
+                          for h, _, g in d_own:
+                              print(f'::error::{tag} dideklarasikan di {h} tapi tertutup kondisi: {gtxt(g)} '
+                                    f'(tidak aktif di .config) -> aktifkan kondisi itu')
+                          bad = True
+                          continue
+                      todo = [h for h, g in vis if os.path.basename(h) not in base]
+                      if not todo:
+                          if src in patched_files:
+                              continue      # sudah dibereskan include yang baru ditambahkan di putaran ini
+                          print(f'::error::{tag} dideklarasikan di {vis[0][0]} (terlihat & sudah di-include) tapi compiler '
+                                f'tetap tidak melihatnya (urutan include / tanda tangan tidak cocok)')
+                          bad = True
+                          continue
+                      rel = os.path.relpath(todo[0], os.path.dirname(f)).replace(os.sep, '/')
+                      line, what = f'#include "{rel}"\n', f'#include "{rel}"'
+                  elif d_ker:
+                      vis = [(h, n) for h, n, g in d_ker if state(g) is True]
+                      vis.sort(key=lambda x: (not x[1].startswith('linux/'), len(x[1])))
+                      if not vis:
+                          print(f'::error::{tag} ada di header kernel {d_ker[0][0]} tapi tertutup kondisi: {gtxt(d_ker[0][2])}')
+                          bad = True
+                          continue
+                      n = vis[0][1]
+                      if any(i == n or i.endswith('/' + n) for i in inc):
+                          if src in patched_files:
+                              continue
+                          print(f'::error::{tag} dideklarasikan di <{n}> (sudah di-include) tapi compiler tetap tidak melihatnya')
+                          bad = True
+                          continue
+                      line, what = f'#include <{n}>\n', f'#include <{n}>'
+                  else:
+                      defs = find_defs(fn)
+                      ok = [d for d in defs if 'static' not in d[1].split() and state(d[3]) is True]
+                      if not ok:
+                          why = ('definisinya static / tertutup kondisi: ' + '; '.join(f'{d[0]} [{d[1]}] {gtxt(d[3])}' for d in defs)
+                                 if defs else 'tidak ada definisi di source BakaSU maupun deklarasi di header kernel (cek versi/branch BakaSU)')
+                          print(f'::error::{tag} dipakai tanpa deklarasi. {why}')
+                          bad = True
+                          continue
+                      p, ret, args, _ = ok[0]
+                      proto = f'extern {ret} {fn}({args});'
+                      if proto in text:
+                          if src in patched_files:
+                              continue
+                          print(f'::error::{tag} prototipe sudah ada tapi compiler tetap tidak melihatnya')
+                          bad = True
+                          continue
+                      line, what = proto + '\n', f'{proto}   /* dari definisi di {p} */'
+                  text = insert_after_includes(text, line, int(ln))
+                  with open(src, 'w') as fh:
+                      fh.write(text)
+                  patched += 1
+                  patched_files.add(src)
+                  print(f'::notice::BakaSU {f}: ditambah {what} (untuk {fn}())')
+              if bad:
+                  sys.exit(1)
+              sys.exit(10 if patched else 0)
+
+          main()
+          PY
+          # make -k: semua target tetap dikompilasi walau satu gagal; skrip BakaSU selalu jalan, jadi semua masalah muncul sekaligus
+          rc=0; mrc=0
+          for pass in 1 2 3; do
+            mrc=0; audit_make || mrc=$?
+            rc=0; python3 "$RUNNER_TEMP/audit_decl.py" || rc=$?
+            [ "$mrc" = 0 ] || break
+            [ "$rc" = 10 ] || break
+            echo "perbaikan otomatis diterapkan -> kompilasi ulang file yang berubah (putaran $pass)"
+          done
+          [ "$mrc" = 0 ] || { echo "::error::kompilasi audit gagal (make exit $mrc); analisis BakaSU di atas tetap dijalankan"; exit 1; }
+          [ "$rc" = 0 ] || { echo "::error::ada fungsi tanpa deklarasi pada kode kernel/hook/BakaSU (lihat ::error:: di atas)"; exit 1; }
+          echo "audit deklarasi: bersih (tanpa implicit declaration pada integrasi maupun BakaSU)"
+          cd out
+          FILES="$(echo $OBJS | tr ' ' '\n') fs/susfs.o $(find drivers/kernelsu fs/nomount -name '*.o' | sort)"
+          PAT='ksu|susfs|nomount|path_umount|filename_lookup|setup_selinux|write_op|sel_handle_status_ops|context_struct_compute_av|security_dump_masked_av|inode_doinit_with_dentry'
+          llvm-nm -A --defined-only $FILES | awk '$(NF-1) ~ /^[TtDdBbRrWwVv]$/ {print $NF}' | sort -u > "$RUNNER_TEMP/def.txt"
+          llvm-nm -A -u $FILES | awk '$(NF-1) == "U" {print $NF}' | grep -E "$PAT" | sort -u > "$RUNNER_TEMP/undef.txt"
+          MISSING="$(comm -23 "$RUNNER_TEMP/undef.txt" "$RUNNER_TEMP/def.txt")"
+          echo "simbol integrasi dirujuk: $(wc -l < "$RUNNER_TEMP/undef.txt"), tanpa definisi: $(echo -n "$MISSING" | grep -c . || true)"
+          if [ -n "$MISSING" ]; then echo "::error::simbol integrasi tanpa definisi (link akan gagal):"; echo "$MISSING"
+            for m in $MISSING; do
+              echo "== $m: objek yang memuat simbol =="; llvm-nm -A $FILES | grep -w "$m" || true
+              echo "== $m: baris di source =="; (cd .. && grep -Rnw -B3 -A1 --include='*.[ch]' "$m" security/selinux drivers/kernelsu/) || true
+            done
+            exit 1
+          fi
+          [ -f drivers/kernelsu/preinit/runner.elf ] || { echo "::error::preinit BakaSU tidak terbangun (runner.elf tidak ada)"; exit 1; }
+          cd ..
+          if [ "$SUSFS_HIDE_MODE" = build ]; then
+            # selftest alat host kallsyms hasil patch: simbol KernelSU/SUSFS/NoMount hilang, simbol biasa tetap ada
+            printf 'ffffff8008080000 T _text\nffffff8008081000 T ksu_handle_x\nffffff8008082000 t anon_ksu_ioctl\nffffff8008083000 T susfs_x\nffffff8008084000 T nomount_y\nffffff8008085000 T add_try_umount\nffffff8008086000 T normal_fn\nffffff8008087000 T do_sys_open\nffffff8008088000 T _etext\n' > ../kmap.txt
+            n() { out/scripts/kallsyms "$@" < ../kmap.txt | sed -n '/^kallsyms_num_syms:/{n;s/[^0-9]//g;p}'; }
+            [ "$(n)" = 9 ] && [ "$(n --ksu-susfs-symbol-hide)" = 4 ] \
+              || { echo "::error::alat kallsyms hasil patch salah: tanpa opsi=$(n) (harus 9), dengan opsi=$(n --ksu-susfs-symbol-hide) (harus 4)"; exit 1; }
+            echo "selftest kallsyms ok: 9 simbol -> 4 setelah hide"
+          fi
+
+      - name: Build kernel
+        working-directory: lk
+        run: |
+          export KCFLAGS="$KCFLAGS_BASE"
+          set -o pipefail
+          # compile.h harus ada sebelum drivers/kernelsu dikompilasi (lihat step audit); -j paralel tidak menjamin urutan init/ vs drivers/
+          make $M -j"$(nproc)" prepare scripts 2>&1 | tail -n 3
+          make $M -j"$(nproc)" init/version.o 2>&1 | tail -n 3
+          [ -f out/include/generated/compile.h ] || { echo "::error::include/generated/compile.h tidak terbentuk"; exit 1; }
+          # -k: semua error tampil dalam satu kali jalan, lalu cetak konteks source-nya
+          if ! make -k $M -j"$(nproc)" Image.gz-dtb 2>&1 | tee ../build.log; then
+            { grep -E '^\.\./[^:]+:[0-9]+:[0-9]+: (fatal )?error:' ../build.log || true; } | head -n 10 | while IFS=: read -r f line _; do
+              f="${f#../}"; echo "== $f:$line"
+              awk -v n="$line" 'NR<=n && /^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)/ {print NR": "$0}' "$f" | tail -n 15
+              sed -n "$((line > 6 ? line - 6 : 1)),$((line + 2))p" "$f"
+            done
+            grep -E 'CONFIG_(STACKTRACE|TRACING|DEBUG_KERNEL|SCHED_DEBUG)\b' out/.config || true
+            exit 1
+          fi
+          grep -q '^-- BakaSU version name:' ../build.log || { echo "::error::log build tanpa versi BakaSU (driver tidak ikut terbangun?)"; exit 1; }
+          if grep -qiE 'preinit.*(disabled|not found)' ../build.log; then echo "::error::preinit BakaSU nonaktif"; exit 1; fi
+          grep -E '^-- BakaSU' ../build.log | sort -u
+
+      - name: Verifikasi hasil build
+        working-directory: lk
+        run: |
+          REL="$(cat out/include/config/kernel.release)"
+          echo "kernel.release = $REL"
+          [ "$REL" = "$EXPECT_RELEASE" ] || { echo "::error::nama kernel salah: $REL (harus $EXPECT_RELEASE)"; exit 1; }
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          llvm-nm out/vmlinux > "$RUNNER_TEMP/syms.txt"
+          strings -a -n 3 out/vmlinux > "$RUNNER_TEMP/vm.str"
+          grep -qF "Linux version $EXPECT_RELEASE ($KBUILD_BUILD_USER@$KBUILD_BUILD_HOST)" "$RUNNER_TEMP/vm.str" \
+            || { echo "::error::banner kernel tidak berisi '$EXPECT_RELEASE ($KBUILD_BUILD_USER@$KBUILD_BUILD_HOST)'"; grep -a 'Linux version' "$RUNNER_TEMP/vm.str" | head -3; exit 1; }
+          echo "banner: Linux version $EXPECT_RELEASE ($KBUILD_BUILD_USER@$KBUILD_BUILD_HOST) ok"
+          # 10/10 fitur SUSFS: dilaporkan susfs_get_enabled_features() + fungsi supercall-nya ada
+          for f in SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME ENABLE_LOG SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT SUS_MAP \
+                   PRIORITY_UID_FILTER HIDE_KSU_SUSFS_SYMBOLS; do
+            grep -qx "CONFIG_KSU_SUSFS_$f" "$RUNNER_TEMP/vm.str" || { echo "::error::fitur SUSFS $f tidak ada di vmlinux"; exit 1; }
+            echo "fitur SUSFS aktif: $f"
+          done
+          for s in susfs_init ksu_handle_susfs_cmd ksu_handle_sys_reboot ksu_handle_setresuid ksu_handle_execveat \
+                   ksu_handle_execveat_sucompat ksu_handle_post_execveat_sucompat ksu_handle_faccessat ksu_handle_stat \
+                   ksu_handle_vfs_fstat ksu_handle_sys_read ksu_handle_input_handle_event ksu_preinit_init \
+                   susfs_is_current_ksu_domain path_umount \
+                   susfs_add_sus_path susfs_add_sus_path_loop susfs_set_sus_path_uid_filter susfs_parse_sus_path_app_strings \
+                   susfs_set_hide_sus_mnts_for_non_su_procs susfs_add_sus_kstat susfs_update_sus_kstat susfs_set_uname \
+                   susfs_enable_log susfs_set_cmdline_or_bootconfig susfs_add_open_redirect susfs_add_sus_map \
+                   susfs_set_priority_uid_filter susfs_is_priority_uid_filtered susfs_parse_priority_app_strings \
+                   susfs_set_avc_log_spoofing susfs_start_sdcard_monitor_fn; do
+            grep -qw "$s" "$RUNNER_TEMP/syms.txt" || { echo "::error::simbol $s tidak ada di vmlinux"; exit 1; }
+          done
+          echo "semua simbol SUSFS / BakaSU ada di vmlinux"
+          grep -aqF "version: $SUSFS_VER" out/vmlinux && echo "versi SUSFS di vmlinux: $SUSFS_VER (ok)" \
+            || { echo "::error::string versi SUSFS $SUSFS_VER tidak ada di vmlinux"; exit 1; }
+          if [ "$SUSFS_VARIANT_LABEL" = GKI ] && grep -qx 'NON-GKI' "$RUNNER_TEMP/vm.str"; then echo "::error::NON-GKI masih ada di vmlinux"; exit 1; fi
+          test -f out/fs/nomount/nomount.o || { echo "::error::fs/nomount tidak ikut terkompilasi"; exit 1; }
+          strings -a out/fs/nomount/nomount.o > "$RUNNER_TEMP/nm.str"
+          grep -qxF "$NM_BASE ($NM_COUNT)" "$RUNNER_TEMP/nm.str" \
+            || { echo "::error::versi NoMount di objek tidak sama dengan '$NM_BASE ($NM_COUNT)'"; grep -E '^[0-9]+ \(' "$RUNNER_TEMP/nm.str" | head; exit 1; }
+          echo "NoMount di kernel: $NM_BASE ($NM_COUNT) = $NM_VER"
+          ls -la out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Verifikasi hide-symbols di vmlinux (varian build)
+        if: env.SUSFS_HIDE_MODE == 'build'
+        working-directory: lk
+        run: |
+          KOPT=""
+          grep -q '^CONFIG_KALLSYMS_ALL=y' out/.config && KOPT="$KOPT --all-symbols"
+          grep -q '^CONFIG_KALLSYMS_ABSOLUTE_PERCPU=y' out/.config && KOPT="$KOPT --absolute-percpu"
+          grep -q '^CONFIG_KALLSYMS_BASE_RELATIVE=y' out/.config && KOPT="$KOPT --base-relative"
+          cnt() { llvm-nm -n out/vmlinux | out/scripts/kallsyms $KOPT "$@" | sed -n '/^kallsyms_num_syms:/{n;s/[^0-9]//g;p}'; }
+          HIDE_N="$(cnt --ksu-susfs-symbol-hide)"; FULL_N="$(cnt)"
+          ADDR="$(awk '$3 == "kallsyms_num_syms" {print $1}' "$RUNNER_TEMP/syms.txt")"
+          [ -n "$ADDR" ] || { echo "::error::kallsyms_num_syms tidak ada di vmlinux"; exit 1; }
+          REAL_N="$(python3 - "$ADDR" <<'KALLSYMS_N_EOF'
+          import struct, sys
+          a = int(sys.argv[1], 16)
+          f = open("out/vmlinux", "rb")
+          h = f.read(64)
+          shoff, = struct.unpack_from("<Q", h, 0x28)
+          shentsize, shnum = struct.unpack_from("<HH", h, 0x3A)
+          f.seek(shoff)
+          tab = f.read(shentsize * shnum)
+          for i in range(shnum):
+              _, typ, _, addr, off, size = struct.unpack_from("<IIQQQQ", tab, i * shentsize)
+              if typ != 8 and addr <= a < addr + size:      # bukan NOBITS
+                  f.seek(off + a - addr)
+                  print(struct.unpack("<I", f.read(4))[0])
+                  break
+          else:
+              sys.exit("::error::kallsyms_num_syms tidak terbaca dari vmlinux")
+          KALLSYMS_N_EOF
+          )"
+          echo "kallsyms: tertanam=$REAL_N, dengan hide=$HIDE_N, tanpa hide=$FULL_N"
+          [ -n "$REAL_N" ] && [ "$REAL_N" = "$HIDE_N" ] && [ "$HIDE_N" -lt "$FULL_N" ] \
+            || { echo "::error::hide-symbols tidak efektif: tabel kallsyms di vmlinux tidak sama dengan hasil alat dengan --ksu-susfs-symbol-hide"; exit 1; }
+          echo "hide-symbols aktif: $((FULL_N - HIDE_N)) simbol KernelSU/SUSFS/NoMount disembunyikan dari kallsyms"
+
+      - name: Paket AnyKernel3
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/.github ak3/README.md ak3/LICENSE ak3/patch ak3/ramdisk ak3/modules
+          KSU_VER=$(sed -n 's/^-- BakaSU version name: //p' build.log | head -n1)
+          [ -n "$KSU_VER" ] || KSU_VER="$(git -C lk/KernelSU describe --tags --always)"
+          cat > ak3/anykernel.sh <<'AKEOF'
+          #!/sbin/sh
+          # AnyKernel3 - LunarKnight / Xiaomi Redmi Note 5 Pro (whyred)
+          properties() { '
+          kernel.string=@REL@ by @AUTHOR@
+          do.devicecheck=1
+          do.modules=0
+          do.cleanup=1
+          device.name1=whyred
+          supported.versions=
+          supported.patchlevels=
+          '; } # end properties
+
+          # whyred: non A/B, Image.gz-dtb (DTB menempel), partisi boot
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          ui_print " ";
+          ui_print "@REL@ (whyred)";
+          ui_print "BakaSU @KSU@ + SUSFS @SUSFS@ + NoMount @NM@";
+          ui_print "by @AUTHOR@";
+
+          split_boot;
+          flash_boot;
+          AKEOF
+          sed -i "s|@REL@|$EXPECT_RELEASE|g; s|@AUTHOR@|$KBUILD_BUILD_USER@$KBUILD_BUILD_HOST|g; s|@KSU@|$KSU_VER|g; s|@SUSFS@|$SUSFS_VER|g; s|@NM@|$NM_VER|g" ak3/anykernel.sh
+          cp lk/out/arch/arm64/boot/Image.gz-dtb ak3/
+          ZIP="LunarKnight-whyred-$EXPECT_RELEASE-BakaSU-SUSFS-NoMount-$(date -u +%Y%m%d).zip"
+          (cd ak3 && zip -r9q "../$ZIP" . -x '*.git*')
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+          unzip -p "$ZIP" anykernel.sh | head -n 6
+          ls -l "$ZIP"
+
+      - name: Upload hasil
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
+          if-no-files-found: error
+
+      - name: Upload log build
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs
+          path: |
+            build.log
+            audit.log
+            ${{ runner.temp }}/susfs/*.log
+          if-no-files-found: ignore
