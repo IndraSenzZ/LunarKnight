@@ -1,0 +1,180 @@
+name: Build LunarKnight whyred (KernelSU-Next dev, tahap 1)
+
+# Kernel  : IndraSenzZ/LunarKnight (4.19)
+# KernelSU: IndraSenzZ/KernelSU-Next, branch dev-4.19 (port dari dev)
+# Tahap 1 : tanpa SUSFS dan NoMount
+# Toolchain: Neutron clang. Tidak ada penekanan error.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: "Nama kernel (rilis: 4.19.325-st21-<nama>)"
+        type: string
+        default: Alicization
+      kernel_author:
+        description: "Author (user@host)"
+        type: string
+        default: Shirakumo@Github
+      kernel_ref:
+        description: "Branch/commit LunarKnight"
+        type: string
+        default: back
+      ksu_ref:
+        description: "Branch/commit KernelSU-Next"
+        type: string
+        default: 8b3029ddd7c04a78e70874d613f5ba723254189e
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  KERNEL_NAME: ${{ inputs.kernel_name }}
+  KERNEL_AUTHOR: ${{ inputs.kernel_author }}
+  KERNEL_REF: ${{ inputs.kernel_ref }}
+  KSU_REF: ${{ inputs.ksu_ref }}
+  MAKE_ARGS: >-
+    O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy
+    OBJDUMP=llvm-objdump STRIP=llvm-strip CROSS_COMPILE=aarch64-linux-gnu-
+    CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- LLVM_IAS=1
+    LOCALVERSION=
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Validasi input
+        run: |
+          [[ "$KERNEL_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$ ]] || { echo "::error::kernel_name tidak valid"; exit 1; }
+          [[ "$KERNEL_AUTHOR" =~ ^([A-Za-z0-9._-]+)@([A-Za-z0-9._-]+)$ ]] || { echo "::error::kernel_author harus user@host"; exit 1; }
+          {
+            echo "KBUILD_BUILD_USER=${BASH_REMATCH[1]}"
+            echo "KBUILD_BUILD_HOST=${BASH_REMATCH[2]}"
+            echo "RELEASE=4.19.325-st21-$KERNEL_NAME"
+          } >> "$GITHUB_ENV"
+
+      - name: Paket build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio zip zstd lz4 xz-utils \
+            patch python3 git curl gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Neutron clang
+        run: |
+          mkdir -p "$HOME/neutron" && cd "$HOME/neutron"
+          curl -fsSL -o antman https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman
+          bash antman -S
+          echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
+          "$HOME/neutron/bin/clang" --version
+
+      - name: Clone source
+        run: |
+          git clone -q https://github.com/IndraSenzZ/LunarKnight.git kernel
+          git -C kernel checkout -q "$KERNEL_REF"
+          git -C kernel log -1 --format='LunarKnight %h %s'
+          git clone -q https://github.com/IndraSenzZ/KernelSU-Next.git kernel/KernelSU-Next
+          git -C kernel/KernelSU-Next checkout -q "$KSU_REF"
+          git -C kernel/KernelSU-Next fetch -q --tags https://github.com/KernelSU-Next/KernelSU-Next.git
+          git -C kernel/KernelSU-Next log -1 --format='KernelSU-Next %h %s'
+          printf -- '-st21\n' > kernel/localversion-st
+
+      - name: Pasang KernelSU-Next dan penyesuaian 4.19
+        working-directory: kernel
+        run: |
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig
+          python3 -I KernelSU-Next/legacy-4.19/prepare_kernel.py
+
+      - name: Konfigurasi
+        working-directory: kernel
+        run: |
+          make $MAKE_ARGS vendor/whyred-perf_defconfig
+          on="MODULES MODULE_UNLOAD KPROBES KRETPROBES DEBUG_KERNEL KALLSYMS_ALL EXT4_FS TMPFS_XATTR TMPFS_POSIX_ACL KSU"
+          args=(-d LOCALVERSION_AUTO -d DEBUG_PREEMPT --set-str LOCALVERSION "-$KERNEL_NAME")
+          for o in $on; do args+=(-e "$o"); done
+          scripts/config --file out/.config "${args[@]}"
+          make $MAKE_ARGS olddefconfig
+          missing=0
+          for o in $on HAVE_SYSCALL_TRACEPOINTS; do
+            grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o tidak aktif"; missing=1; }
+          done
+          [ "$missing" = 0 ]
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          make $MAKE_ARGS headers_install   # dibutuhkan preinit KernelSU
+          make $MAKE_ARGS prepare
+          make $MAKE_ARGS -j"$(nproc)" security/selinux/
+          make $MAKE_ARGS -j"$(nproc)" Image.gz-dtb 2>&1 | tee ../build.log
+
+      - name: Verifikasi hasil
+        working-directory: kernel
+        run: |
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          [ "$(cat out/include/config/kernel.release)" = "$RELEASE" ] \
+            || { echo "::error::rilis $(cat out/include/config/kernel.release) != $RELEASE"; exit 1; }
+          for s in kernelsu_init ksu_syscall_hook_init ksu_preinit_init sys_call_table __arm64_sys_ni_syscall; do
+            grep -q " [a-zA-Z] $s\$" out/System.map || { echo "::error::simbol $s tidak ada"; exit 1; }
+          done
+          echo "Jumlah baris warning di log: $(grep -c 'warning:' ../build.log || true)"
+
+      - name: Paket AnyKernel3
+        run: |
+          git clone -q --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/.github ak3/README.md ak3/patch ak3/ramdisk ak3/modules
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb ak3/
+          cat > ak3/anykernel.sh <<AK_EOF
+          #!/sbin/sh
+          # AnyKernel3 - Xiaomi Redmi Note 5 Pro (whyred)
+          properties() { '
+          kernel.string=$RELEASE by $KERNEL_AUTHOR
+          do.devicecheck=1
+          do.modules=0
+          do.cleanup=1
+          device.name1=whyred
+          supported.versions=
+          supported.patchlevels=
+          '; } # end properties
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          ui_print " ";
+          ui_print "$RELEASE (whyred) - KernelSU-Next dev";
+          ui_print "by $KERNEL_AUTHOR";
+
+          split_boot;
+          flash_boot;
+          AK_EOF
+          ZIP="$RELEASE-ksunext-dev-$(date +%Y%m%d).zip"
+          (cd ak3 && zip -qr9 "../$ZIP" .)
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Unggah zip
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.RELEASE }}-ksunext-dev
+          path: ${{ env.ZIP }}
+          compression-level: 0
+
+      - name: Unggah log dan config
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs
+          path: |
+            build.log
+            kernel/out/.config
+          if-no-files-found: ignore
