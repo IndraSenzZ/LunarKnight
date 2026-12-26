@@ -2198,7 +2198,7 @@ static ssize_t disksize_store(struct device *dev,
 		disksize = zram_size;
 
 	else
-		disksize = (u64)SZ_1G * 2;
+		disksize = (u64)SZ_1G * 3;
 
 	down_write(&zram->init_lock);
 	if (init_done(zram)) {
