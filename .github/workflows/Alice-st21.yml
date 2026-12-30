@@ -1,0 +1,632 @@
+name: LK-ST21-Alicization
+
+# Kernel Xiaomi whyred 4.19.325 (ROM custom Android 13-17)
+#   LunarKnight (branch back)
+# + KSU-Multi-Manager (KernelSU turunan backslashxx: KernelSU, KernelSU-Next, BakaSU, FinaSU, SukiSU-Nova)
+# + SUSFS v2.4.0 (susfs_patch_to_4.19.patch di root repo LunarKnight), 10/10 fitur
+# + NoMount 2.4.1-900
+# + Neutron clang + AnyKernel3
+#
+# Hook: KernelSU memakai hook bawaannya (tabel syscall + LSM, tanpa kprobe, tanpa edit source),
+# hook VFS SUSFS datang dari patch SUSFS. susfs_inline_hook_patches.sh TIDAK dipakai: skrip itu untuk
+# KernelSU resmi/Next dan memanggil fungsi yang tidak ada di KSU-Multi-Manager (gagal link).
+#
+# Semua sumber dikunci ke commit yang sudah diverifikasi. Untuk naik versi, ganti *_REF di bawah.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: "Nama kernel (harus diawali 4.19.325-)"
+        type: string
+        default: "4.19.325-st21-Alicization"
+      author:
+        description: "Author (user@host)"
+        type: string
+        default: "Shirakumo@Github"
+
+permissions:
+  contents: read
+
+env:
+  KERNEL_REPO: https://github.com/IndraSenzZ/LunarKnight
+  KERNEL_REF: 37c36f2a87410b90cbd1f3442d4f9f476bdab0a8
+  KSU_REPO: https://github.com/IndraSenzZ/KSU-Multi-Manager
+  KSU_REF: 7c9fb8d2f9e33115216d230efd5c153ea717c425
+  NOMOUNT_REPO: https://github.com/maxsteeel/nomount
+  NOMOUNT_REF: 76dd549067e6b17eab588fd16cb88984cbe1f517
+  AK3_REPO: https://github.com/osm0sis/AnyKernel3
+  AK3_REF: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+  NEUTRON_TAG: "06092026"
+  NEUTRON_SHA256: 531083928c8e37f6b31e324dbfd0b5a8323f989b1c57ff2c1368b889b5b1bd30
+  DEFCONFIG: vendor/whyred-perf_defconfig
+  KERNEL_NAME_IN: ${{ inputs.kernel_name || '4.19.325-st21-Alicization' }}
+  AUTHOR_IN: ${{ inputs.author || 'Shirakumo@Github' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Paket build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev cpio zstd patch zip python3 git curl \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Ambil source (commit terkunci)
+        run: |
+          set -euo pipefail
+          get() { # <dir> <repo> <ref> <depth-args>
+            git init -q "$1"
+            git -C "$1" remote add origin "$2"
+            git -C "$1" fetch -q $4 origin "$3"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+            echo "$1: $(git -C "$1" log -1 --format='%h %cs %s')"
+          }
+          get kernel "$KERNEL_REPO" "$KERNEL_REF" --depth=1
+          # NoMount butuh riwayat penuh: nomor versinya = jumlah commit
+          get kernel/NoMount "$NOMOUNT_REPO" "$NOMOUNT_REF" --tags
+          get kernel/KernelSU "$KSU_REPO" "$KSU_REF" --depth=1
+
+      - name: Nama kernel + author
+        run: |
+          set -euo pipefail
+          cd kernel
+          case "$KERNEL_NAME_IN" in
+            4.19.325-?*) SUFFIX="${KERNEL_NAME_IN#4.19.325}" ;;
+            *) echo "::error::nama kernel harus diawali 4.19.325-"; exit 1 ;;
+          esac
+          [[ "$SUFFIX" =~ ^-[A-Za-z0-9._+-]+$ ]] || { echo "::error::nama kernel hanya boleh huruf, angka, . _ + -"; exit 1; }
+          [[ "$AUTHOR_IN" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$ ]] || { echo "::error::author harus berbentuk user@host"; exit 1; }
+          [ "$(make -s kernelversion)" = 4.19.325 ] || { echo "::error::versi source bukan 4.19.325"; exit 1; }
+          rm -f localversion-st   # seluruh sufiks dipegang CONFIG_LOCALVERSION
+          {
+            echo "LOCALVERSION_TAG=$SUFFIX"
+            echo "EXPECT_RELEASE=$KERNEL_NAME_IN"
+            echo "KBUILD_BUILD_USER=${AUTHOR_IN%@*}"
+            echo "KBUILD_BUILD_HOST=${AUTHOR_IN#*@}"
+          } >> "$GITHUB_ENV"
+
+      - name: Integrasi SUSFS
+        run: |
+          set -euo pipefail
+          cd kernel
+          P="$PWD/susfs_patch_to_4.19.patch"  # patch milik repo kernel (ikut terkunci oleh KERNEL_REF)
+
+          # Bagian scripts/kallsyms.c ditulis untuk kallsyms 4.19 stok, tool di LunarKnight lebih baru:
+          # dipisah dari patch lalu dipasang berdasarkan struktur.
+          python3 - "$P" "$RUNNER_TEMP/susfs.patch" "$RUNNER_TEMP/kallsyms.part" <<'PYEOF'
+          import re, sys
+          src, main, part = sys.argv[1:]
+          parts = re.split(r"(?m)^(?=diff --git )", open(src).read())
+          tool = [p for p in parts if p.startswith("diff --git a/scripts/kallsyms.c ")]
+          assert len(tool) == 1, "bagian scripts/kallsyms.c tidak ditemukan"
+          open(main, "w").write("".join(p for p in parts if p is not tool[0]))
+          open(part, "w").write(tool[0])
+          PYEOF
+
+          patch -p1 --no-backup-if-mismatch < "$RUNNER_TEMP/susfs.patch" | tee "$RUNNER_TEMP/susfs.log" || true
+          # LunarKnight punya fs_context + FAKE_UNAME, jadi tepat lima file ini menolak sebagian hunk
+          GOT="$(find . -name '*.rej' | sort | xargs)"
+          WANT="./fs/namespace.c.rej ./fs/proc/cmdline.c.rej ./fs/proc/task_mmu.c.rej ./fs/super.c.rej ./kernel/sys.c.rej"
+          [ "$GOT" = "$WANT" ] || { echo "::error::reject tidak sesuai dugaan: $GOT"; exit 1; }
+          rm $WANT
+          find . -name '*.orig' -delete
+
+          # hunk yang ditolak, disesuaikan untuk LunarKnight (tanpa fuzz)
+          cat > "$RUNNER_TEMP/susfs_fixup.patch" <<'PATCHEOF'
+          --- a/fs/namespace.c
+          +++ b/fs/namespace.c
+          @@ -28,9 +28,21 @@
+           #include <linux/sched/task.h>
+           #include <linux/fs_context.h>
+           
+          +#ifdef CONFIG_KSU_SUSFS
+          +#include <linux/susfs_def.h>
+          +#endif // #ifdef CONFIG_KSU_SUSFS
+          +
+           #include "pnode.h"
+           #include "internal.h"
+           
+          +#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          +extern bool susfs_is_current_ksu_domain(void);
+          +extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
+          +
+          +#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */
+          +
+          +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          +
+           /* Maximum number of mounts in a mount namespace */
+           unsigned int sysctl_mount_max __read_mostly = 100000;
+           
+          @@ -1094,7 +1106,22 @@
+           		return ERR_PTR(-EINVAL);
+           	sb = fc->root->d_sb;
+           
+          +#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          +	// - We will just stop checking for ksu process if /sdcard/Android is accessible,
+          +	//   for the sake of performance
+          +	if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {
+          +		if (susfs_is_current_ksu_domain()) {
+          +			mnt = susfs_alloc_non_unshare_ksu_vfsmnt(fc->source ?: "none");
+          +			goto bypass_orig_flow;
+          +		}
+          +	}
+          +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          +
+           	mnt = alloc_vfsmnt(fc->source ?: "none");
+          +
+          +#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          +bypass_orig_flow:
+          +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+           	if (!mnt)
+           		return ERR_PTR(-ENOMEM);
+           
+          --- a/fs/proc/cmdline.c
+          +++ b/fs/proc/cmdline.c
+          @@ -27,8 +27,20 @@
+           }
+           #endif
+           
+          +#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          +extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
+          +extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+          +#endif
+          +
+           static int cmdline_proc_show(struct seq_file *m, void *v)
+           {
+          +#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          +	if (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+          +		susfs_spoof_cmdline_or_bootconfig(m);
+          +		seq_putc(m, '\n');
+          +		return 0;
+          +	}
+          +#endif
+           #ifdef CONFIG_INITRAMFS_IGNORE_SKIP_FLAG
+           	seq_puts(m, proc_command_line);
+           #else
+          --- a/fs/proc/task_mmu.c
+          +++ b/fs/proc/task_mmu.c
+          @@ -21,6 +21,10 @@
+           #include <linux/pkeys.h>
+           #include <linux/mm_inline.h>
+           
+          +#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
+          +#include <linux/susfs_def.h>
+          +#endif // #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
+          +
+           #include <asm/elf.h>
+           #include <asm/tlb.h>
+           #include <asm/tlbflush.h>
+          --- a/fs/super.c
+          +++ b/fs/super.c
+          @@ -37,8 +37,16 @@
+           #include <linux/lockdep.h>
+           #include <linux/user_namespace.h>
+           #include <linux/fs_context.h>
+          +#ifdef CONFIG_KSU_SUSFS
+          +#include <linux/susfs_def.h>
+          +#endif // #ifdef CONFIG_KSU_SUSFS
+           #include "internal.h"
+           
+          +#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          +extern bool susfs_is_current_ksu_domain(void);
+          +extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
+          +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          +
+           static int thaw_super_locked(struct super_block *sb);
+           
+           static LIST_HEAD(super_blocks);
+          --- a/kernel/sys.c
+          +++ b/kernel/sys.c
+          @@ -1287,12 +1287,20 @@
+           #endif
+           #endif
+           
+          +#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          +extern struct static_key_false susfs_is_uname_spoof_buffer_set;
+          +extern void susfs_spoof_uname(struct new_utsname* tmp);
+          +#endif
+           SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+           {
+           	struct new_utsname tmp;
+           
+           	down_read(&uts_sem);
+           	memcpy(&tmp, utsname(), sizeof(tmp));
+          +#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          +	if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
+          +		susfs_spoof_uname(&tmp);
+          +#endif
+           #ifndef CONFIG_FAKE_UNAME_NONE
+           	if (current_uid().val == 0) {
+           		if (!strncmp(current->comm, "bpfloader", 9) ||
+          PATCHEOF
+          patch -p1 -F0 --no-backup-if-mismatch < "$RUNNER_TEMP/susfs_fixup.patch"
+
+          # HIDE_KSU_SUSFS_SYMBOLS: daftar nama diambil dari patch SUSFS, ditambah pola nama
+          python3 - "$RUNNER_TEMP/kallsyms.part" <<'PYEOF'
+          import re, sys
+          names = re.findall(r'(?m)^\+\t\t"([^"\n]+)",$', open(sys.argv[1]).read())
+          assert len(names) > 100, "tabel simbol SUSFS tidak terbaca"
+          p = "scripts/kallsyms.c"
+          s = open(p).read()
+
+          def once(old, new):
+              global s
+              assert s.count(old) == 1, "anchor kallsyms.c: " + old
+              s = s.replace(old, new)
+
+          table = ("static const char * const ksu_susfs_names[] = {\n"
+                   + "".join('\t"%s",\n' % n for n in names) + "\tNULL\n};\n\n"
+                   "static int ksu_susfs_hidden(const char *name)\n{\n"
+                   "\tconst char * const *p;\n\n"
+                   "\tfor (p = ksu_susfs_names; *p; p++)\n"
+                   "\t\tif (!strcmp(name, *p))\n\t\t\treturn 1;\n"
+                   '\treturn strstr(name, "ksu_") || strstr(name, "susfs") ||\n'
+                   '\t       strstr(name, "nomount") || strstr(name, "kernelsu");\n}\n\n')
+          once("static void usage(void)\n{\n", "static int ksu_susfs_symbol_hide;\n\nstatic void usage(void)\n{\n")
+          once('"[--base-relative] < in.map > out.S\\n"', '"[--base-relative] [--ksu-susfs-symbol-hide] < in.map > out.S\\n"')
+          once("static int symbol_valid(const struct sym_entry *s)\n{\n\tconst char *name = sym_name(s);\n",
+               table + "static int symbol_valid(const struct sym_entry *s)\n{\n\tconst char *name = sym_name(s);\n\n"
+               "\tif (ksu_susfs_symbol_hide && ksu_susfs_hidden(name))\n\t\treturn 0;\n")
+          once('\t\t\tif(strcmp(argv[i], "--all-symbols") == 0)\n\t\t\t\tall_symbols = 1;\n',
+               '\t\t\tif(strcmp(argv[i], "--all-symbols") == 0)\n\t\t\t\tall_symbols = 1;\n'
+               '\t\t\telse if (strcmp(argv[i], "--ksu-susfs-symbol-hide") == 0)\n\t\t\t\tksu_susfs_symbol_hide = 1;\n')
+          open(p, "w").write(s)
+          print("kallsyms: %d nama + pola" % len(names))
+          PYEOF
+
+          grep -q -- '--ksu-susfs-symbol-hide' scripts/link-vmlinux.sh
+          sed -i 's/"NON-GKI"/"GKI"/g' include/linux/susfs.h   # label di manager saja
+          VER="$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' include/linux/susfs.h)"
+          echo "SUSFS_VER=$VER" >> "$GITHUB_ENV"
+          echo "SUSFS $VER terpasang"
+
+      - name: Integrasi KSU-Multi-Manager
+        run: |
+          set -euo pipefail
+          cd kernel
+
+          # Perbaikan bug dukungan SUSFS di KSU-Multi-Manager: semua proses root -> non-root (system_server,
+          # service init, shell adb) ditandai "umounted" sehingga sus mount/path juga tersembunyi dari sistem.
+          # SUSFS asli hanya menandai anak zygote / zygote_next yang memang di-umount.
+          cat > "$RUNNER_TEMP/ksu_susfs_zygote.patch" <<'PATCHEOF'
+          diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
+          index ee61588b..34d00137 100644
+          --- a/kernel/hook/setuid_hook.c
+          +++ b/kernel/hook/setuid_hook.c
+          @@ -3,6 +3,7 @@
+           #endif // #ifdef CONFIG_KSU_SUSFS
+           
+           #ifdef CONFIG_KSU_SUSFS
+          +// same ranges as upstream SUSFS: only real zygote children are ever flagged
+           static inline bool is_zygote_isolated_service_uid(uid_t uid)
+           {
+               uid %= 100000;
+          @@ -16,43 +17,32 @@ static inline bool is_zygote_normal_app_uid(uid_t uid)
+           }
+           
+           extern u32 susfs_zygote_sid;
+          -extern struct cred *ksu_cred;
+          +extern u32 susfs_zygote_next_sid;
+           extern struct work_struct susfs_extra_works;
+           
+          -struct susfs_handle_setuid_tw {
+          -    struct callback_head cb;
+          -};
+          -
+          -static void susfs_handle_setuid_tw_func(struct callback_head *cb)
+          +static __always_inline void ksu_handle_susfs_zygote_child(struct cred *new, const struct cred *old, uid_t new_uid)
+           {
+          -    struct susfs_handle_setuid_tw *tw = container_of(cb, struct susfs_handle_setuid_tw, cb);
+          -    const struct cred *saved = override_creds(ksu_cred);
+          -
+          -    revert_creds(saved);
+          -    kfree(tw);
+          -}
+          +    bool from_zygote = susfs_is_sid_equal(old, susfs_zygote_sid);
+          +    bool from_zygote_next = susfs_zygote_next_sid && susfs_is_sid_equal(old, susfs_zygote_next_sid);
+           
+          -static void ksu_handle_extra_susfs_work(void)
+          -{
+          -    struct susfs_handle_setuid_tw *tw;
+          +    // umount first: once flagged, sus mounts can no longer be looked up by this task
+          +    ksu_handle_umount(new, old);
+           
+          -    if (work_pending(&susfs_extra_works))
+          +    // init services, system_server, adbd shell, ... must never be flagged
+          +    if (!from_zygote && !from_zygote_next)
+                   return;
+           
+          -    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+          -    if (!tw) {
+          -        pr_err("susfs: No enough memory\n");
+          +    if (!is_zygote_isolated_service_uid(new_uid) &&
+          +        !(is_zygote_normal_app_uid(new_uid) && ksu_uid_should_umount(new_uid)))
+                   return;
+          -    }
+           
+          -    tw->cb.func = susfs_handle_setuid_tw_func;
+          -    schedule_work(&susfs_extra_works);
+          +    // re-flag the sus_path_loop entries
+          +    if (!work_pending(&susfs_extra_works))
+          +        schedule_work(&susfs_extra_works);
+           
+          -    int err = task_work_add(current, &tw->cb, TWA_RESUME);
+          -    if (err) {
+          -        kfree(tw);
+          -        pr_err("susfs: Failed adding task_work 'susfs_handle_setuid_tw', err: %d\n", err);
+          -    }
+          +    susfs_set_current_proc_umounted();
+          +    if (from_zygote_next)
+          +        susfs_set_current_proc_umounted_for_zygote_next();
+           }
+           #endif // #ifdef CONFIG_KSU_SUSFS
+           
+          @@ -67,12 +57,6 @@ static __always_inline void ksu_handle_setresuid_cred(struct cred *new, const st
+           	// old process is not root, ignore it.
+           	if (unlikely(!!old_uid))
+           		return;
+          -#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          -    // Check if spawned process is isolated service first, and force to do umount if so
+          -    if (is_zygote_isolated_service_uid(new_uid)) {
+          -        goto do_umount;
+          -    }
+          -#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+           
+           	if (IS_ENABLED(CONFIG_KSU_DEBUG))
+           		pr_info("handle_setresuid from %d to %d\n", old_uid, new_uid);
+          @@ -85,21 +69,11 @@ static __always_inline void ksu_handle_setresuid_cred(struct cred *new, const st
+           	if (ksu_is_allow_uid_for_current(new_uid))
+           		goto kill_seccomp;
+           
+          -	// Handle kernel umount
+          -do_umount:
+          -    // Handle kernel umount
+          -    ksu_handle_umount(new, old);
+          -
+          -#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+          -    //susfs_run_sus_path_loop(new_uid);
+          -#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+          -
+           #ifdef CONFIG_KSU_SUSFS
+          -    ksu_handle_extra_susfs_work();
+          -
+          -    susfs_set_current_proc_umounted();
+          -
+          -    return;
+          +	ksu_handle_susfs_zygote_child(new, old, new_uid);
+          +#else
+          +	// Handle kernel umount
+          +	ksu_handle_umount(new, old);
+           #endif // #ifdef CONFIG_KSU_SUSFS
+           	return;
+           
+          diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
+          index 56a2319c..cc33996d 100644
+          --- a/kernel/selinux/selinux.c
+          +++ b/kernel/selinux/selinux.c
+          @@ -250,6 +250,7 @@ void escape_to_root_for_adb_root(void)
+           u32 susfs_ksu_sid = 0;
+           u32 susfs_init_sid = 0;
+           u32 susfs_zygote_sid = 0;
+          +u32 susfs_zygote_next_sid = 0; // stays 0 when the policy has no zygote_next domain
+           u32 susfs_priv_app_sid = 0;
+           
+           static inline void susfs_set_sid(const char *secctx_name, u32 *out_sid)
+          @@ -308,6 +309,10 @@ u32 susfs_get_current_sid(void) {
+           void susfs_set_zygote_sid(void)
+           {
+               susfs_set_sid(KERNEL_ZYGOTE_DOMAIN, &susfs_zygote_sid);
+          +
+          +    if (security_secctx_to_secid("u:r:zygote_next:s0", strlen("u:r:zygote_next:s0"),
+          +                                 &susfs_zygote_next_sid))
+          +        susfs_zygote_next_sid = 0;
+           }
+           
+           bool susfs_is_current_zygote_domain(void) {
+          PATCHEOF
+          git -C KernelSU apply --verbose "$RUNNER_TEMP/ksu_susfs_zygote.patch"
+
+          # KSU memanggil kallsyms_on_each_symbol(); di 4.19 fungsi itu hanya dikompilasi bila CONFIG_LIVEPATCH.
+          # Sama dengan mainline d721def7392a (v5.19): guard dihapus.
+          python3 - <<'PYEOF'
+          import re
+          p = "kernel/kallsyms.c"
+          s = open(p).read()
+          s, n = re.subn(r"#ifdef CONFIG_LIVEPATCH\n((?:/\*(?:(?!\*/).)*\*/\n)?int kallsyms_on_each_symbol\(.*?\n\}\n)"
+                         r"#endif /\* CONFIG_LIVEPATCH \*/\n", r"\1", s, flags=re.S)
+          assert n == 1, "guard kallsyms_on_each_symbol tidak ditemukan"
+          open(p, "w").write(s)
+          PYEOF
+
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+      - name: Integrasi NoMount + path_umount
+        run: |
+          set -euo pipefail
+          cd kernel
+          # sama dengan NoMount/kernel/setup.sh, tanpa fetch/checkout ulang (commit sudah terkunci)
+          ln -s ../NoMount/kernel/src fs/nomount
+          printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+          sed -i '$ { /^endmenu/ i source "fs/nomount/Kconfig"
+          }' fs/Kconfig
+          grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig
+
+          COUNT="$(git -C NoMount rev-list --count HEAD)"
+          TAG="$(sed -n 's/^version=v//p' NoMount/module/module.prop)"
+          BASE="$(sed -n 's/^#define NOMOUNT_BASE_VERSION "\([0-9]*\)"/\1/p' NoMount/kernel/src/nomount.h)"
+          [ "$(printf '2.4.1\n%s\n' "$TAG" | sort -V | head -n1)" = 2.4.1 ] && [ "$COUNT" -ge 900 ] \
+            || { echo "::error::NoMount $TAG-$COUNT, minimal 2.4.1-900"; exit 1; }
+          { echo "NM_VER=$TAG-$COUNT"; echo "NM_STRING=$BASE ($COUNT)"; } >> "$GITHUB_ENV"
+          echo "NoMount $TAG-$COUNT"
+
+          # path_umount (kernel 5.9) untuk fitur umount KernelSU, tanpa jalur set_fs
+          python3 - <<'PYEOF'
+          p = "fs/namespace.c"
+          s = open(p).read()
+          anchor = "static bool is_mnt_ns_file("
+          assert "path_umount" not in s and s.count(anchor) == 1
+          assert 0 <= s.find("static int do_umount(") < s.index(anchor)
+          code = """static int can_umount(const struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+
+          	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+          		return -EINVAL;
+          	if (!may_mount())
+          		return -EPERM;
+          	if (path->dentry != path->mnt->mnt_root)
+          		return -EINVAL;
+          	if (!check_mnt(mnt))
+          		return -EINVAL;
+          	if (mnt->mnt.mnt_flags & MNT_LOCKED)
+          		return -EINVAL;
+          	if (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+          		return -EPERM;
+          	return 0;
+          }
+
+          int path_umount(struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+          	int ret;
+
+          	ret = can_umount(path, flags);
+          	if (!ret)
+          		ret = do_umount(mnt, flags);
+
+          	/* we must not call path_put() as that would clear mnt_expiry_mark */
+          	dput(path->dentry);
+          	mntput_no_expire(mnt);
+          	return ret;
+          }
+
+          """
+          open(p, "w").write(s.replace(anchor, code + anchor))
+          PYEOF
+          grep -q '^extern void __init mnt_init(void);' fs/internal.h
+          sed -i '/^extern void __init mnt_init(void);/a int path_umount(struct path *path, int flags);' fs/internal.h
+
+      - name: Neutron clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/neutron"
+          curl -fsSL --retry 3 -o neutron.tar.zst \
+            "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/$NEUTRON_TAG/neutron-clang-$NEUTRON_TAG.tar.zst"
+          echo "$NEUTRON_SHA256  neutron.tar.zst" | sha256sum -c -
+          tar -I zstd -xf neutron.tar.zst -C "$HOME/neutron"
+          rm neutron.tar.zst
+          "$HOME/neutron/bin/clang" --version | head -n1
+          echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
+          echo "MAKE_ARGS=O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- LOCALVERSION=" >> "$GITHUB_ENV"
+
+      - name: Konfigurasi kernel
+        run: |
+          set -euo pipefail
+          cd kernel
+          make $MAKE_ARGS "$DEFCONFIG"
+          SUSFS_OPTS="SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME ENABLE_LOG HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT SUS_MAP PRIORITY_UID_FILTER"
+          ON="KSU KSU_TAMPER_SYSCALL_TABLE KSU_LSM_SECURITY_HOOKS KSU_SUSFS NOMOUNT TMPFS_XATTR TMPFS_POSIX_ACL"
+          for f in $SUSFS_OPTS; do ON="$ON KSU_SUSFS_$f"; done
+          for c in $ON; do scripts/config --file out/.config -e "$c"; done
+          scripts/config --file out/.config -d KSU_DEBUG -d KSU_HACK_ARM64_BRANCH_LINK -d LOCALVERSION_AUTO \
+            --set-str LOCALVERSION "$LOCALVERSION_TAG"
+          make $MAKE_ARGS olddefconfig
+          for c in $ON THREAD_INFO_IN_TASK OVERLAY_FS SECURITY_SELINUX KALLSYMS; do
+            grep -qx "CONFIG_$c=y" out/.config || { echo "::error::CONFIG_$c tidak aktif"; exit 1; }
+          done
+          ! grep -qx 'CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' out/.config
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          cd kernel
+          make $MAKE_ARGS -j"$(nproc)" Image.gz-dtb 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verifikasi hasil
+        run: |
+          set -euo pipefail
+          cd kernel
+          REL="$(cat out/include/config/kernel.release)"
+          [ "$REL" = "$EXPECT_RELEASE" ] || { echo "::error::nama kernel '$REL', harusnya '$EXPECT_RELEASE'"; exit 1; }
+          strings -a out/vmlinux > "$RUNNER_TEMP/vm.str"
+          llvm-nm out/vmlinux > "$RUNNER_TEMP/syms.txt"
+          grep -qF "Linux version $REL ($KBUILD_BUILD_USER@$KBUILD_BUILD_HOST)" "$RUNNER_TEMP/vm.str" \
+            || { echo "::error::banner kernel tidak memuat nama + author"; exit 1; }
+          for f in SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME ENABLE_LOG HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG \
+                   OPEN_REDIRECT SUS_MAP PRIORITY_UID_FILTER; do
+            grep -qx "CONFIG_KSU_SUSFS_$f" "$RUNNER_TEMP/vm.str" || { echo "::error::SUSFS $f tidak ada di vmlinux"; exit 1; }
+            echo "SUSFS aktif: $f"
+          done
+          for s in susfs_init susfs_add_sus_path susfs_add_sus_path_loop susfs_add_sus_kstat susfs_set_uname \
+                   susfs_enable_log susfs_set_cmdline_or_bootconfig susfs_add_open_redirect susfs_add_sus_map \
+                   susfs_set_priority_uid_filter susfs_set_hide_sus_mnts_for_non_su_procs susfs_set_avc_log_spoofing \
+                   susfs_start_sdcard_monitor_fn path_umount; do
+            grep -qw "$s" "$RUNNER_TEMP/syms.txt" || { echo "::error::simbol $s tidak ada di vmlinux"; exit 1; }
+          done
+          grep -qF "$NM_STRING" "$RUNNER_TEMP/vm.str" || { echo "::error::versi NoMount $NM_STRING tidak ada di vmlinux"; exit 1; }
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          echo "OK: $REL, SUSFS $SUSFS_VER (10/10), NoMount $NM_VER"
+
+      - name: Paket AnyKernel3
+        run: |
+          set -euo pipefail
+          git init -q ak3
+          git -C ak3 fetch -q --depth=1 "$AK3_REPO" "$AK3_REF"
+          git -C ak3 checkout -q --detach FETCH_HEAD
+          rm -rf ak3/.git ak3/.github ak3/README.md ak3/patch ak3/ramdisk ak3/modules
+          cat > ak3/anykernel.sh <<'AKEOF'
+          # AnyKernel3 - Xiaomi Redmi Note 5 / 5 Pro (whyred)
+          properties() { '
+          kernel.string=@REL@ by @AUTHOR@
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=whyred
+          supported.versions=
+          supported.patchlevels=
+          '; } # end properties
+
+          # whyred: non A/B, DTB menempel di Image.gz-dtb, ramdisk tidak diubah
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          ui_print " ";
+          ui_print "@REL@ by @AUTHOR@";
+          ui_print "KSU-Multi-Manager + SUSFS @SUSFS@ + NoMount @NM@";
+
+          split_boot;
+          flash_boot;
+          AKEOF
+          sed -i "s|@REL@|$EXPECT_RELEASE|g; s|@AUTHOR@|$KBUILD_BUILD_USER@$KBUILD_BUILD_HOST|g; s|@SUSFS@|$SUSFS_VER|g; s|@NM@|$NM_VER|g" ak3/anykernel.sh
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb ak3/
+          echo "ZIP_NAME=$EXPECT_RELEASE-whyred-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+
+      - name: Upload zip flashable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ak3/
+          if-no-files-found: error
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            kernel/out/.config
+          include-hidden-files: true
+          if-no-files-found: ignore
